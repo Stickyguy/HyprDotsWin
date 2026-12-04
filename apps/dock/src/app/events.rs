@@ -210,6 +210,10 @@ pub fn menu_bar_mirror_event(hwnd: HWND, event: crate::menubar::MirrorEvent) -> 
                 MirrorEvent::Scroll(point, delta) => used = bar.scroll_usage_at(point, delta)?,
                 MirrorEvent::VolumeFlush => bar.flush_volume()?,
                 MirrorEvent::ProgressTick => bar.progress_tick(&gfx)?,
+                MirrorEvent::NotchHoverTick => bar.notch_hover_tick(&gfx)?,
+                MirrorEvent::FinishNotchCollapse(epoch) => {
+                    bar.finish_notch_collapse(&gfx, epoch)?
+                }
                 MirrorEvent::Dismiss => bar.dismiss_island(&gfx)?,
             }
             Ok(None)
@@ -468,6 +472,20 @@ pub fn menu_bar_check_pointer() {
 pub fn menu_bar_finish_hide(completed_epoch: Option<usize>) {
     with_app("ocultar barra superior", |app| match &mut app.menubar {
         Some(bar) => bar.finish_hide(&app.gfx, completed_epoch),
+        None => Ok(()),
+    });
+}
+
+pub fn menu_bar_notch_hover_tick() {
+    with_app("expandir notch", |app| match &mut app.menubar {
+        Some(bar) => bar.notch_hover_tick(&app.gfx),
+        None => Ok(()),
+    });
+}
+
+pub fn menu_bar_finish_notch_collapse(completed_epoch: Option<usize>) {
+    with_app("contraer notch", |app| match &mut app.menubar {
+        Some(bar) => bar.finish_notch_collapse(&app.gfx, completed_epoch),
         None => Ok(()),
     });
 }

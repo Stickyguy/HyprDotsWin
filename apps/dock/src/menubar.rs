@@ -19,6 +19,8 @@
 use anyhow::Result;
 #[path = "menubar/keyboard.rs"]
 mod keyboard;
+#[path = "menubar/notch.rs"]
+mod notch;
 use muelle_config::{IslandStyle, Language};
 use muelle_shell::{
     accessories::{Kind as AccessoryKind, Snapshot as AccessorySnapshot},
@@ -354,6 +356,7 @@ impl Look {
     fn panel_content_height(&self) -> f32 {
         match self.panel {
             Some(Island::Music | Island::Volume) => 180.0,
+            Some(Island::Notch(tab)) => notch::panel_height(tab),
             Some(Island::Usage) => {
                 74.0 + Provider::ALL
                     .into_iter()
@@ -386,6 +389,8 @@ enum Island {
     /// The volume slider under the speaker icon (issue #55): not opened
     /// from the island, so it has no trigger there.
     Volume,
+    /// Modular expanded notch hub (Media, Clipboard, File Shelf).
+    Notch(notch::NotchTab),
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -441,6 +446,7 @@ struct VolumeTrack {
 #[derive(Clone, Copy)]
 enum IslandAction {
     Toggle(Island),
+    SelectTab(notch::NotchTab),
     Media(MediaControl),
     Player(u64),
     Volume(VolumeTrack),
@@ -675,6 +681,7 @@ pub struct MenuBar {
     usage_viewport: Option<UsageViewport>,
     suppress_volume_release: bool,
     panel: Option<Island>,
+    notch: notch::NotchState,
     visual_height: i32,
     triggers_span: Span,
     panel_span: Span,
@@ -729,6 +736,8 @@ pub enum MirrorEvent {
     Scroll(POINT, i16),
     VolumeFlush,
     ProgressTick,
+    NotchHoverTick,
+    FinishNotchCollapse(Option<usize>),
     Dismiss,
 }
 
@@ -774,7 +783,10 @@ unsafe extern "system" fn mirror_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         WM_TIMER if w.0 == HIDE_ANIMATION_TIMER => MirrorEvent::FinishHide(None),
         WM_TIMER if w.0 == VOLUME_TIMER => MirrorEvent::VolumeFlush,
         WM_TIMER if w.0 == PROGRESS_TIMER => MirrorEvent::ProgressTick,
+        WM_TIMER if w.0 == notch::HOVER_TIMER => MirrorEvent::NotchHoverTick,
+        WM_TIMER if w.0 == notch::COLLAPSE_TIMER => MirrorEvent::FinishNotchCollapse(None),
         HIDE_ANIMATION_DONE => MirrorEvent::FinishHide(Some(w.0)),
+        notch::COLLAPSE_DONE => MirrorEvent::FinishNotchCollapse(Some(w.0)),
         DISMISS_ISLAND => MirrorEvent::Dismiss,
         WM_CAPTURECHANGED => {
             // Avoid reentering the app borrow inside Set/ReleaseCapture.
@@ -858,6 +870,8 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         WM_TIMER if w.0 == VOLUME_TIMER => app::menu_bar_volume_flush(),
         WM_TIMER if w.0 == PROGRESS_TIMER => app::menu_bar_progress_tick(),
         WM_TIMER if w.0 == MONITOR_TIMER => app::menu_bar_monitor_tick(),
+        WM_TIMER if w.0 == notch::HOVER_TIMER => app::menu_bar_notch_hover_tick(),
+        WM_TIMER if w.0 == notch::COLLAPSE_TIMER => app::menu_bar_finish_notch_collapse(None),
         WM_CAPTURECHANGED => {
             // Avoid reentering the app borrow inside Set/ReleaseCapture.
             unsafe {
@@ -872,6 +886,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         }
         WM_TIMER if w.0 == HIDE_ANIMATION_TIMER => app::menu_bar_finish_hide(None),
         HIDE_ANIMATION_DONE => app::menu_bar_finish_hide(Some(w.0)),
+        notch::COLLAPSE_DONE => app::menu_bar_finish_notch_collapse(Some(w.0)),
         DISMISS_ISLAND => app::menu_bar_dismiss_island(),
         REGISTRY_CHANGED => app::menu_bar_registry_changed(),
         ACCESSORIES_CHANGED => app::menu_bar_accessories_changed(),
@@ -1515,6 +1530,7 @@ impl MenuBar {
             usage_viewport: None,
             suppress_volume_release: false,
             panel: None,
+            notch: notch::NotchState::default(),
             visual_height: 0,
             triggers_span: Span::default(),
             panel_span: Span::default(),
@@ -1595,6 +1611,7 @@ impl MenuBar {
 
     pub fn set_visible(&mut self, visible: bool) -> Result<()> {
         if !visible {
+            self.notch_cleanup();
             self.keyboard = None;
             self.cancel_progress();
             self.release_volume(None)?;
@@ -1969,8 +1986,8 @@ impl MenuBar {
         if (self.volume_drag.is_some() || self.seeking()) && !inside {
             return Ok(());
         }
-        if !inside && self.panel.take().is_some() {
-            self.refresh(gfx)?;
+        if !inside && self.panel.is_some() {
+            self.dismiss_island(gfx)?;
         }
         if !self.auto_hide || self.revealed == inside {
             return Ok(());
@@ -2168,6 +2185,9 @@ impl MenuBar {
             && x < self.panel_span.right
             && point.y >= self.bounds.bottom
             && point.y < hit_zones(self.hwnd.0 as isize).panel_bottom;
+        if !within_bar || x < self.triggers_span.left || x >= self.triggers_span.right {
+            self.notch_cancel_hover();
+        }
         if (within_bar || within_panel) && self.hide_until.is_some() {
             self.hover(gfx, true)?;
         } else if !within_bar && !within_panel {
@@ -2198,13 +2218,15 @@ impl MenuBar {
         if self.panel.is_some() && (x < span.left || x >= span.right) {
             self.dismiss_island(gfx)?;
         }
+        self.notch_track_hover(x, y);
         self.hover(gfx, true)
     }
 
     pub fn dismiss_island(&mut self, gfx: &Gfx) -> Result<()> {
+        self.notch_cancel_hover();
         self.cancel_progress();
         self.release_volume(None)?;
-        if self.panel.take().is_some() {
+        if self.panel.take().is_some() && !self.notch_start_collapse(gfx)? {
             self.refresh(gfx)?;
         }
         Ok(())
@@ -2511,17 +2533,12 @@ impl MenuBar {
         {
             match action {
                 IslandAction::Toggle(island) => {
-                    self.panel = toggle_panel(self.panel, island);
-                    if self.panel.is_some() {
-                        let mut track = TRACKMOUSEEVENT {
-                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: self.hwnd,
-                            dwHoverTime: 0,
-                        };
-                        // SAFETY: `track` describes our live window.
-                        unsafe { TrackMouseEvent(&mut track)? };
+                    if !self.notch_toggle_click(gfx, island)? {
+                        return Ok(());
                     }
+                }
+                IslandAction::SelectTab(tab) => {
+                    return self.notch_select_tab(gfx, tab);
                 }
                 IslandAction::Refresh => {
                     if let Some(usage) = &mut self.usage {
@@ -3261,13 +3278,27 @@ impl MenuBar {
             right = left - px(ITEM_GAP);
         }
 
+        let animate_open = look.panel.is_some()
+            && (self.notch.collapsing || self.look.as_ref().is_none_or(|old| old.panel.is_none()));
+        self.notch_cancel_collapse();
+        self.notch.clear_popup_host();
         self.island_hits.clear();
         self.volume_controls = None;
         self.progress_controls = None;
         self.usage_viewport = None;
         self.triggers_span = Span::default();
         self.panel_span = Span::default();
-        self.draw_island(gfx, look, &layers, width, height, left_end, right)?;
+        self.draw_island(
+            gfx,
+            look,
+            &layers,
+            width,
+            height,
+            visual_height,
+            left_end,
+            right,
+            animate_open,
+        )?;
         // The free stretches either side of the island, or the whole middle
         // without one: the widest, kept clear of the items, is the mascot's.
         let clear = px(16.0);
@@ -3296,10 +3327,18 @@ impl MenuBar {
             let span = volume_span_under((left + right) / 2.0, width, look.scale);
             let geometry = IslandGeometry::new(span, height + px(PANEL_GAP), look);
             let theme = look.popup_theme();
+            let popup_layers = self.attach_popup_host(
+                gfx,
+                &layers,
+                Vector2::new(width, visual_height),
+                Vector2::new((span.left + span.right) / 2.0, height),
+                look.scale,
+                animate_open,
+            )?;
             let content = popup_surface(
                 gfx,
                 theme,
-                &layers,
+                &popup_layers,
                 geometry,
                 px(look.panel_height()),
                 span.width() / 2.0,
@@ -3378,8 +3417,10 @@ impl MenuBar {
         layers: &VisualCollection,
         width: f32,
         bar_height: f32,
+        visual_height: f32,
         left_end: f32,
         right_start: f32,
+        animate_open: bool,
     ) -> Result<()> {
         let px = |logical: f32| (logical * look.scale).round();
         let style = look.widgets.island_style;
@@ -3415,12 +3456,13 @@ impl MenuBar {
         } else {
             None
         };
+        let notch_bounds = Span {
+            left: left_end + px(8.0),
+            right: right_start - px(8.0),
+        };
         let triggers = match style {
             IslandStyle::Notch => trigger_layout(
-                Span {
-                    left: left_end + px(8.0),
-                    right: right_start - px(8.0),
-                },
+                notch_bounds,
                 width / 2.0,
                 look.scale,
                 look.track.is_some(),
@@ -3437,7 +3479,31 @@ impl MenuBar {
             ),
         };
         let [(_, music), (_, usage)] = triggers;
-        let (Some(first), Some(last)) = (music.or(usage), usage.or(music)) else {
+        let hub_only = style == IslandStyle::Notch && music.is_none() && usage.is_none();
+        let hub = if style != IslandStyle::Notch {
+            None
+        } else if hub_only {
+            notch::compact_anchor_span(notch_bounds, width / 2.0, look.scale)
+        } else {
+            let existing = Span {
+                left: music.or(usage).map_or(0.0, |s| s.left),
+                right: usage.or(music).map_or(0.0, |s| s.right),
+            };
+            notch::append_hub_span(notch_bounds, existing, look.scale)
+        };
+        let active_tab = match look.panel {
+            Some(Island::Notch(tab)) => tab,
+            _ => self.notch.tab,
+        };
+        let segments: Vec<(Island, Span)> = [
+            music.map(|span| (Island::Music, span)),
+            usage.map(|span| (Island::Usage, span)),
+            hub.map(|span| (Island::Notch(active_tab), span)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let (Some((_, first)), Some((_, last))) = (segments.first(), segments.last()) else {
             return Ok(());
         };
         self.triggers_span = Span {
@@ -3457,11 +3523,12 @@ impl MenuBar {
                 (surface, pill_height, px(5.0))
             }
         };
-        let divider = music
-            .zip(usage)
-            .map(|(music, usage)| ((music.right + usage.left) / 2.0).round());
         let c = &gfx.compositor;
-        if let Some(x) = divider {
+        let dividers: Vec<f32> = segments
+            .windows(2)
+            .map(|pair| ((pair[0].1.right + pair[1].1.left) / 2.0).round())
+            .collect();
+        for &x in &dividers {
             add_visual(
                 c,
                 &compact,
@@ -3473,10 +3540,7 @@ impl MenuBar {
             )?;
         }
         let providers = island_providers(look);
-        for (kind, span) in triggers {
-            let Some(span) = span else {
-                continue;
-            };
+        for (index, &(kind, span)) in segments.iter().enumerate() {
             let geometry = IslandGeometry::new(span, 0.0, look);
             let segment = c.CreateContainerVisual()?;
             segment.SetSize(Vector2::new(geometry.width, compact_height))?;
@@ -3527,25 +3591,42 @@ impl MenuBar {
                         .map(|(provider, x)| (provider, look.screen.left + (span.left + x) as i32))
                         .collect();
                 }
+                Island::Notch(_) => {
+                    if hub_only {
+                        notch::draw_compact_anchor(gfx, &content, geometry, compact_height)?;
+                    } else {
+                        notch::draw_compact_hub_button(gfx, &content, geometry, compact_height)?;
+                    }
+                }
             }
-            let (left, right) = match kind {
-                Island::Music => (span.left, divider.unwrap_or(span.right)),
-                Island::Usage => (divider.unwrap_or(span.left), span.right),
-                Island::Volume => (span.left, span.right),
-            };
+            let left = index
+                .checked_sub(1)
+                .and_then(|prev| dividers.get(prev).copied())
+                .unwrap_or(span.left);
+            let right = dividers.get(index).copied().unwrap_or(span.right);
             self.island_hits.push(IslandHit {
                 bounds: (left, 0.0, right, bar_height),
                 action: IslandAction::Toggle(kind),
             });
-            if look.panel != Some(kind) {
+            let open_here = match (look.panel, kind) {
+                (Some(Island::Notch(_)), Island::Notch(_)) => true,
+                (Some(open), current) => open == current,
+                (None, _) => false,
+            };
+            if !open_here {
                 continue;
             }
             let desired = px(match kind {
                 Island::Music => 360.0,
                 Island::Usage | Island::Volume => ISLAND_EXPANDED_WIDTH,
+                Island::Notch(_) => notch::PANEL_WIDTH,
             });
+            let anchor = match kind {
+                Island::Notch(_) => self.triggers_span,
+                _ => span,
+            };
             self.panel_span = match style {
-                IslandStyle::Notch => panel_span(span, width, desired),
+                IslandStyle::Notch => panel_span(anchor, width, desired),
                 IslandStyle::Bubble => bubble_panel_span(self.triggers_span, width, desired),
             };
             let volume_span = if kind == Island::Music && look.status.volume.is_some() {
@@ -3558,7 +3639,17 @@ impl MenuBar {
             let geometry = IslandGeometry::new(self.panel_span, bar_height + px(PANEL_GAP), look);
             let height = px(look.panel_height());
             let theme = look.popup_theme();
-            let content = popup_surface(gfx, theme, layers, geometry, height, px(PANEL_RADIUS))?;
+            let center_x = (self.panel_span.left + self.panel_span.right) / 2.0;
+            let popup_layers = self.attach_popup_host(
+                gfx,
+                layers,
+                Vector2::new(width, visual_height),
+                Vector2::new(center_x, bar_height),
+                look.scale,
+                animate_open,
+            )?;
+            let content =
+                popup_surface(gfx, theme, &popup_layers, geometry, height, px(PANEL_RADIUS))?;
             match kind {
                 Island::Music => {
                     if let Some(track) = &look.track {
@@ -3569,7 +3660,7 @@ impl MenuBar {
                         let volume_content = popup_surface(
                             gfx,
                             theme,
-                            layers,
+                            &popup_layers,
                             volume_geometry,
                             height,
                             span.width() / 2.0,
@@ -3583,6 +3674,9 @@ impl MenuBar {
                 }
                 Island::Usage => {
                     self.draw_usage_panel(gfx, &content, geometry, height, look, &providers)?
+                }
+                Island::Notch(tab) => {
+                    notch::draw_panel(gfx, &content, geometry, height, tab, &mut self.island_hits)?
                 }
                 Island::Volume => {}
             }
@@ -4604,6 +4698,7 @@ fn available_panel(open: Option<Island>, music: bool, usage: bool, volume: bool)
         Island::Music => music,
         Island::Usage => usage,
         Island::Volume => volume,
+        Island::Notch(_) => true,
     })
 }
 
@@ -5324,6 +5419,7 @@ fn draw_bubble_player(
 
 impl Drop for MenuBar {
     fn drop(&mut self) {
+        self.notch_cleanup();
         self.tray_registry = None;
         self.tray = None;
         self.keyboard = None;
@@ -6677,8 +6773,18 @@ mod island_tests {
                     look.usage_enabled = true;
                     look.usage.providers[Provider::OpenCode as usize] = ProviderUsage::default();
                     bar.apply_look(&gfx, look.clone())?;
-                    assert!(bar.island_hits.is_empty() && bar.panel.is_none());
-                    assert_eq!(bar.triggers_span.width(), 0.0);
+                    assert!(bar.panel.is_none());
+                    assert!(
+                        !bar.island_hits
+                            .iter()
+                            .any(|hit| matches!(hit.action, IslandAction::Toggle(Island::Usage)))
+                    );
+                    if style == IslandStyle::Bubble {
+                        assert!(bar.island_hits.is_empty());
+                        assert_eq!(bar.triggers_span.width(), 0.0);
+                    } else {
+                        assert!(bar.triggers_span.width() > 0.0);
+                    }
                     look.usage.providers[Provider::OpenCode as usize] = ProviderUsage {
                         state: State::Ready,
                         windows: quota.clone(),
