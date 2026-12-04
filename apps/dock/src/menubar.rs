@@ -711,6 +711,7 @@ pub struct MenuBar {
     shelf: Option<shelf::FileShelf>,
     drop_target_registered: bool,
     shown_on_screen: bool,
+    dirty_while_hidden: bool,
     visual_height: i32,
     triggers_span: Span,
     panel_span: Span,
@@ -1588,6 +1589,7 @@ impl MenuBar {
             shelf: primary.then(shelf::FileShelf::default),
             drop_target_registered: shelf::register_drop_target(hwnd),
             shown_on_screen: false,
+            dirty_while_hidden: false,
             visual_height: 0,
             triggers_span: Span::default(),
             panel_span: Span::default(),
@@ -1686,8 +1688,11 @@ impl MenuBar {
             self.keyboard = None;
             self.cancel_progress();
             self.release_volume(None)?;
-        } else if self.look.as_ref().is_some_and(|look| look.panel.is_some()) && self.panel.is_none()
+        } else if self.dirty_while_hidden
+            || (self.look.as_ref().is_some_and(|look| look.panel.is_some())
+                && self.panel.is_none())
         {
+            self.dirty_while_hidden = false;
             needs_rebuild = true;
         }
         if needs_rebuild && !TICK_PENDING.swap(true, Ordering::Relaxed) {
@@ -2518,6 +2523,10 @@ impl MenuBar {
         self.status.buttons = status::taskbar_buttons();
         self.status.battery_percentage = status::battery_percentage_enabled();
         self.status.privacy = status::privacy();
+        if !self.visible && self.widgets.notch_only {
+            self.dirty_while_hidden = true;
+            return Ok(());
+        }
         let Some(mut look) = self.look.clone() else {
             return self.refresh(gfx);
         };
@@ -2546,6 +2555,10 @@ impl MenuBar {
             self.restart_accessories(gfx)?;
         }
         self.schedule_next_minute();
+        if !self.visible && self.widgets.notch_only {
+            self.dirty_while_hidden = true;
+            return Ok(());
+        }
         self.refresh(gfx)
     }
 
@@ -2562,6 +2575,11 @@ impl MenuBar {
             && let Some(monitor) = &self.accessories
         {
             monitor.audio_changed();
+        }
+        if !self.visible && self.widgets.notch_only {
+            self.status.volume = volume;
+            self.dirty_while_hidden = true;
+            return Ok(());
         }
         self.apply_volume_reading(gfx, volume)
     }
@@ -2596,6 +2614,10 @@ impl MenuBar {
             .as_ref()
             .is_some_and(bluetooth::Monitor::is_on);
         self.status.bluetooth_on = on;
+        if !self.visible && self.widgets.notch_only {
+            self.dirty_while_hidden = true;
+            return Ok(());
+        }
         let Some(mut look) = self.look.clone() else {
             return self.refresh(gfx);
         };
@@ -3020,6 +3042,10 @@ impl MenuBar {
 
     /// Track changes only need to update the contents of the island.
     pub fn media_changed(&mut self, gfx: &Gfx) -> Result<()> {
+        if !self.visible && self.widgets.notch_only {
+            self.dirty_while_hidden = true;
+            return Ok(());
+        }
         let Some(mut look) = self.look.clone() else {
             return self.refresh(gfx);
         };
@@ -3814,7 +3840,9 @@ impl MenuBar {
                     }
                     (left, right, px(PANEL_SHADOW_MARGIN))
                 } else {
-                    (screen_triggers.left, screen_triggers.right, px(12.0))
+                    // `island_mask` already curves inward by 12 px at each shoulder,
+                    // so 0 px outer margin keeps the HWND flush with zero clipping.
+                    (screen_triggers.left, screen_triggers.right, 0.0)
                 };
             let left_rel = (union_left - margin).max(0.0).floor();
             let right_rel = (union_right + margin).min(width).ceil().max(left_rel + 1.0);
@@ -5222,10 +5250,21 @@ fn island_shadow(
     size: Vector2,
     geometry: IslandGeometry,
 ) -> Result<SpriteVisual> {
+    island_shadow_sized(c, mask, size, geometry, 12.0, 5.0)
+}
+
+fn island_shadow_sized(
+    c: &Compositor,
+    mask: &CompositionBrush,
+    size: Vector2,
+    geometry: IslandGeometry,
+    blur: f32,
+    offset_y: f32,
+) -> Result<SpriteVisual> {
     let shadow = c.CreateDropShadow()?;
     shadow.SetMask(mask)?;
-    shadow.SetBlurRadius(geometry.px(12.0))?;
-    shadow.SetOffset(Vector3::new(0.0, geometry.px(5.0), 0.0))?;
+    shadow.SetBlurRadius(geometry.px(blur))?;
+    shadow.SetOffset(Vector3::new(0.0, geometry.px(offset_y), 0.0))?;
     shadow.SetColor(rgba(0, 0, 0, 92))?;
     let host = c.CreateSpriteVisual()?;
     host.SetSize(size)?;
@@ -5251,7 +5290,19 @@ fn island_surface(
     island.SetOffset(Vector3::new(island_left.round(), 0.0, 0.0))?;
     let content = island.Children()?;
     let silhouette = gfx.island_mask(island_width, island_height, scale)?;
-    content.InsertAtTop(&island_shadow(c, &silhouette.cast()?, size, geometry)?)?;
+    let (blur, offset_y) = if look.widgets.notch_only && look.panel.is_none() {
+        (6.0, 2.0)
+    } else {
+        (12.0, 5.0)
+    };
+    content.InsertAtTop(&island_shadow_sized(
+        c,
+        &silhouette.cast()?,
+        size,
+        geometry,
+        blur,
+        offset_y,
+    )?)?;
 
     let tint = match (look.light, look.glass) {
         (true, true) => rgba(247, 249, 252, 243),

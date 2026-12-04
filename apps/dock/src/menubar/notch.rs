@@ -2002,12 +2002,20 @@ mod tests {
         assert!(!look.clock_time.is_empty());
         assert!(!look.clock_date.is_empty());
 
-        // Collapsed HWND is tightly sized around the pill (no full-width dead zone).
+        // Collapsed HWND is flush with the pill silhouette (0 px residual side margin).
         let screen_w = look.screen.right - look.screen.left;
         let collapsed_w = bar.bounds.right - bar.bounds.left;
         let collapsed_notch_screen_left = bar.bounds.left + bar.triggers_span.left as i32;
         assert!(collapsed_w > 0 && collapsed_w < screen_w / 2);
-        assert!(bar.triggers_span.left >= 0.0 && bar.triggers_span.right <= collapsed_w as f32);
+        assert_eq!(bar.triggers_span.left, 0.0);
+        assert_eq!(bar.triggers_span.right, collapsed_w as f32);
+
+        // Passive updates while hidden (fullscreen game) defer D2D redraws until restored.
+        bar.dirty_while_hidden = false;
+        bar.media_changed(&gfx)?;
+        assert!(bar.dirty_while_hidden);
+        bar.tick(&gfx)?;
+        assert!(bar.dirty_while_hidden);
 
         // Expanding grows the HWND to the panel width while keeping the compact pill
         // pinned to the exact same screen coordinate and all hits in HWND-local space.

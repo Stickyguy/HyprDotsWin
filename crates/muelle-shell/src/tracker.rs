@@ -24,7 +24,10 @@ use windows::{
             PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
         },
         UI::{
-            Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+            Shell::{
+                PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+                QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+            },
             WindowsAndMessaging::{
                 EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
                 GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect,
@@ -527,8 +530,27 @@ pub fn foreground_is_fullscreen(screen: RECT) -> bool {
         if process_image(pid).is_some_and(|image| is_shell_overlay_host(&image)) {
             return false;
         }
-        fullscreen_owner_chain(hwnd, screen)
+        if fullscreen_owner_chain(hwnd, screen) {
+            return true;
+        }
+        // Catch exclusive D3D/Vulkan fullscreen games during mode transitions
+        // on the monitor hosting the foreground window without hiding other monitors.
+        window_on_screen(hwnd, screen)
+            && SHQueryUserNotificationState()
+                .is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
     }
+}
+
+fn window_on_screen(hwnd: HWND, screen: RECT) -> bool {
+    let mut rect = RECT::default();
+    // SAFETY: Read-only window rectangle query into stack storage.
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return false;
+    }
+    rect.left < screen.right
+        && rect.right > screen.left
+        && rect.top < screen.bottom
+        && rect.bottom > screen.top
 }
 
 /// Windows' own overlay hosts: input panels, Start, Search, the shell's
