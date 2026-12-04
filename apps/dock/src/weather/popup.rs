@@ -43,6 +43,8 @@ pub struct Context {
     pub anchor: RECT,
     pub screen: RECT,
     pub edge: DockEdge,
+    /// Anchor sits at the top edge (Notch), so the forecast opens below it.
+    pub below: bool,
     pub scale: f32,
     pub look: Look,
     pub language: Language,
@@ -84,6 +86,7 @@ impl Popup {
             context.anchor,
             context.screen,
             context.edge,
+            context.below,
             context.scale,
             context.has_data,
         )
@@ -142,13 +145,16 @@ impl Popup {
         !self.context.same_surface(context)
     }
     pub fn same_display(&self, context: Context) -> bool {
-        self.context.screen == context.screen && self.context.edge == context.edge
+        self.context.screen == context.screen
+            && self.context.edge == context.edge
+            && self.context.below == context.below
     }
     pub fn update(&mut self, gfx: &Gfx, context: Context, data: Option<&Data>) -> Result<()> {
         let layout = Layout::new(
             context.anchor,
             context.screen,
             context.edge,
+            context.below,
             context.scale,
             context.has_data,
         )
@@ -483,6 +489,7 @@ mod tests {
                                 bottom: -30000,
                             },
                             edge: DockEdge::Bottom,
+                            below: false,
                             scale,
                             look: Look {
                                 material,

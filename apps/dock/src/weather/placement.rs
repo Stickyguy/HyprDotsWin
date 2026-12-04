@@ -1,4 +1,5 @@
 //! A fixed, non-magnifying item at the end of the Dock, inside its glass.
+#[cfg(test)]
 use muelle_core::{
     frame::{DockEdge, Frame},
     layout::{Layout, Metrics, Rect},
@@ -11,12 +12,14 @@ pub struct Placement {
     pub compact: bool,
 }
 
+#[cfg(test)]
 fn length(icon: f32, edge: DockEdge) -> f32 {
     icon * if edge.is_vertical() { 2.2 } else { 4.6 }
 }
 
 /// Reserve space before fitting/centering the Dock. No artificial app slot is
 /// inserted, so previews, pinning, keyboard selection and drag IDs stay intact.
+#[cfg(test)]
 pub fn reserve(layout: &mut Layout, metrics: &Metrics, edge: DockEdge) {
     layout.width += length(metrics.icon, edge)
         + if layout.slots.is_empty() {
@@ -28,6 +31,7 @@ pub fn reserve(layout: &mut Layout, metrics: &Metrics, edge: DockEdge) {
 
 /// Follow the same trailing edge and slide as the retained Dock glass. This
 /// leaves the whole card inside its reserved space even when nearby icons grow.
+#[cfg(test)]
 pub fn place(
     frame: Frame,
     layout: &Layout,

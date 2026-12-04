@@ -278,6 +278,14 @@ enum Action {
     SystemMonitor,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeatherSummary {
+    pub degrees: String,
+    pub title: String,
+    pub subtitle: String,
+    pub glyph: crate::gfx::WeatherGlyph,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MenuBarWidgets {
     pub island_style: IslandStyle,
@@ -332,8 +340,8 @@ struct Look {
     /// as macOS does on the menu bars of the other displays.
     dim_app: bool,
     clock: String,
-    clock_date: String,
     clock_time: String,
+    weather: Option<WeatherSummary>,
     /// The input language indicator, when more than one is installed.
     input: Option<String>,
     battery: Option<Battery>,
@@ -709,6 +717,7 @@ pub struct MenuBar {
     notch: notch::NotchState,
     clipboard: Option<clipboard::ClipboardHistory>,
     shelf: Option<shelf::FileShelf>,
+    weather: Option<WeatherSummary>,
     drop_target_registered: bool,
     shown_on_screen: bool,
     dirty_while_hidden: bool,
@@ -1587,6 +1596,7 @@ impl MenuBar {
             notch: notch::NotchState::default(),
             clipboard: primary.then(|| clipboard::ClipboardHistory::listen(hwnd)),
             shelf: primary.then(shelf::FileShelf::default),
+            weather: None,
             drop_target_registered: shelf::register_drop_target(hwnd),
             shown_on_screen: false,
             dirty_while_hidden: false,
@@ -2829,6 +2839,40 @@ impl MenuBar {
         Ok(())
     }
 
+    pub fn set_weather(&mut self, gfx: &Gfx, weather: Option<WeatherSummary>) -> Result<()> {
+        if self.weather == weather {
+            return Ok(());
+        }
+        self.weather = weather.clone();
+        if !self.visible && self.widgets.notch_only {
+            self.dirty_while_hidden = true;
+            return Ok(());
+        }
+        let Some(mut look) = self.look.clone() else {
+            return self.refresh(gfx);
+        };
+        look.weather = weather;
+        self.apply_look(gfx, look)
+    }
+
+    pub fn weather_anchor(&self, x: f32, y: f32) -> Option<(RECT, RECT, f32)> {
+        let hit = self.island_hits.iter().any(|hit| {
+            matches!(hit.action, IslandAction::System(notch::SystemControl::Weather))
+                && hit.at(x, y)
+        });
+        if !hit {
+            return None;
+        }
+        let look = self.look.as_ref()?;
+        let anchor = RECT {
+            left: self.bounds.left + self.triggers_span.left.round() as i32,
+            top: self.bounds.top,
+            right: self.bounds.left + self.triggers_span.right.round() as i32,
+            bottom: self.bounds.bottom,
+        };
+        Some((anchor, look.screen, look.scale))
+    }
+
     pub fn input_switcher_anchor(&self, x: f32, y: f32) -> Option<POINT> {
         if y < 0.0 || y >= (self.bounds.bottom - self.bounds.top) as f32 {
             return None;
@@ -2938,8 +2982,8 @@ impl MenuBar {
                     .active_display
                     .is_some_and(|display| display != monitor.screen),
             clock,
-            clock_date,
             clock_time,
+            weather: self.weather.clone(),
             input: system::input_language(),
             battery: system::battery(),
             status: self.status,
@@ -3178,7 +3222,7 @@ impl MenuBar {
         self.hwnd
     }
 
-    fn shown(&self) -> bool {
+    pub fn shown(&self) -> bool {
         self.visible && (!self.auto_hide || self.revealed)
     }
 
@@ -3738,6 +3782,11 @@ impl MenuBar {
             Some(Island::Notch(tab)) => tab,
             _ => self.notch.tab,
         };
+        let prepared_pill = (style == IslandStyle::Notch
+            && look.widgets.notch_only
+            && look.track.is_none())
+        .then(|| notch::PreparedClockPill::new(gfx, look))
+        .transpose()?;
         let segments: Vec<(Island, Span)> = if style == IslandStyle::Notch {
             // Unify Media + Notch hub into one primary segment so there is never a
             // duplicate music player; keep AI Usage beside it in the same notch.
@@ -3746,19 +3795,22 @@ impl MenuBar {
             } else {
                 Island::Notch(active_tab)
             };
+            let desired_pill = prepared_pill
+                .as_ref()
+                .map(notch::PreparedClockPill::desired_width);
             let primary_span = if let Some(music_span) = music {
                 Some(music_span)
             } else if let Some(usage_span) = usage {
                 // Place a compact idle hub anchor on the left of Usage if space permits.
                 let gap = px(8.0);
-                let hub_w = px(108.0);
+                let hub_w = desired_pill.unwrap_or_else(|| px(108.0));
                 let left = usage_span.left - gap - hub_w;
                 (left >= notch_inner_bounds.left).then_some(Span {
                     left,
                     right: left + hub_w,
                 })
             } else {
-                notch::compact_anchor_span(notch_inner_bounds, width / 2.0, look.scale)
+                notch::compact_anchor_span(notch_inner_bounds, width / 2.0, look.scale, desired_pill)
             };
             [
                 primary_span.map(|span| (primary_kind, span)),
@@ -3953,13 +4005,13 @@ impl MenuBar {
                             track,
                             cover.as_ref(),
                         )?;
-                    } else if look.widgets.notch_only {
+                    } else if let Some(pill) = &prepared_pill {
                         notch::draw_compact_clock_pill(
                             gfx,
                             &content,
                             geometry,
                             compact_height,
-                            look,
+                            pill,
                         )?;
                     } else {
                         notch::draw_compact_anchor(gfx, &content, geometry, compact_height)?;

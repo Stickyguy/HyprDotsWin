@@ -28,7 +28,7 @@ use windows_numerics::{Vector2, Vector3};
 
 use crate::{
     appearance::{Look, Material},
-    gfx::{Gfx, LabelBrush},
+    gfx::{Gfx, Ink, LabelBrush},
 };
 use muelle_shell::{app_badges::Badge, icons::IconImage};
 
@@ -357,6 +357,50 @@ pub struct SlotContent<'a> {
     pub badge: Option<&'a CompositionSurfaceBrush>,
 }
 
+/// Compact date & day tile drawn inside the Dock's trailing non-magnifying slot.
+#[derive(Clone, Copy)]
+pub struct DateInput<'a> {
+    pub text: &'a str,
+    pub icon: f32,
+}
+
+pub fn date_tile_length(icon: f32, edge: DockEdge) -> f32 {
+    icon * if edge.is_vertical() { 1.3 } else { 1.9 }
+}
+
+/// Reserves fixed trailing space inside the Dock glass for the Date & Day tile
+/// without altering `layout.elastic_width`, keeping app magnification and slot IDs intact.
+pub fn reserve_date_tile(layout: &mut Layout, metrics: &muelle_core::layout::Metrics, edge: DockEdge) {
+    layout.width += date_tile_length(metrics.icon, edge)
+        + if layout.slots.is_empty() {
+            0.0
+        } else {
+            metrics.gap
+        };
+}
+
+/// Splits a locale date string such as `"vie. 4 dic."` or `"Fri 4 Dec"` into
+/// `(weekday_upper, day_month)` for the two-line Dock date card.
+pub(crate) fn split_date_lines(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), String::new());
+    }
+    fn clean(word: &str) -> &str {
+        word.trim_end_matches('.')
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return (String::new(), String::new());
+    };
+    let rest: Vec<&str> = parts.map(clean).filter(|s| !s.is_empty()).collect();
+    if rest.is_empty() {
+        (String::new(), clean(first).to_owned())
+    } else {
+        (clean(first).to_uppercase(), rest.join(" "))
+    }
+}
+
 pub struct SceneInput<'a> {
     pub layout: &'a Layout,
     pub contents: &'a [SlotContent<'a>],
@@ -367,6 +411,8 @@ pub struct SceneInput<'a> {
     pub frame: DockFrame,
     /// Shown above an icon dragged out of the dock.
     pub remove_label: Option<&'a LabelBrush>,
+    /// Trailing non-magnifying Date & Day tile rendered directly inside the Dock glass.
+    pub date: Option<DateInput<'a>>,
 }
 
 /// App badge on a minimized-window thumbnail: side relative to the slot, and
@@ -490,6 +536,41 @@ mod attention_tests {
     }
 
     #[test]
+    fn dock_date_splits_locales_and_preserves_app_magnification_geometry() {
+        assert_eq!(
+            split_date_lines("vie. 4 dic."),
+            ("VIE".to_owned(), "4 dic".to_owned())
+        );
+        assert_eq!(
+            split_date_lines("Fri 4 Dec"),
+            ("FRI".to_owned(), "4 Dec".to_owned())
+        );
+        assert_eq!(
+            split_date_lines("12月4日"),
+            (String::new(), "12月4日".to_owned())
+        );
+        for edge in [DockEdge::Bottom, DockEdge::Left, DockEdge::Right] {
+            let metrics = Metrics::DEFAULT;
+            let apps = layout(&[ItemKind::Icon; 6], &metrics);
+            let mut with_date = apps.clone();
+            reserve_date_tile(&mut with_date, &metrics, edge);
+            assert_eq!(with_date.elastic_width, apps.width);
+            assert!(with_date.width > apps.width);
+            let mag = Magnifier {
+                range: 210.0,
+                max_scale: 1.6,
+            };
+            let state = magnify(&with_date, 100.0, 1.0, &mag);
+            let apps_state = magnify(&apps, 100.0, 1.0, &mag);
+            assert_eq!(state.rects, apps_state.rects);
+            let tile_start = state.right - metrics.padding - date_tile_length(metrics.icon, edge);
+            for rect in &state.rects {
+                assert!(rect.x + rect.width <= tile_start + 0.1);
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "Requires Windows desktop composition"]
     fn windows_app_badges_show_counts_and_dots_at_the_icons_corner() -> Result<()> {
         use muelle_shell::app_badges::Badge;
@@ -524,6 +605,7 @@ mod attention_tests {
                 scale,
                 frame: DockFrame::new(DockEdge::Bottom, (0.0, 0.0), layout.height),
                 remove_label: None,
+                date: None,
             },
         )?;
         let visual = |scene: &Scene, index: usize| {
@@ -610,6 +692,7 @@ mod attention_tests {
                 scale,
                 frame: DockFrame::new(DockEdge::Bottom, (0.0, 0.0), layout.height),
                 remove_label: None,
+                date: None,
             },
         )?;
         let root = scene.root.clone();
@@ -698,6 +781,7 @@ mod attention_tests {
                         scale,
                         frame: DockFrame::new(DockEdge::Bottom, (0.0, 0.0), layout.height),
                         remove_label: None,
+                        date: None,
                     },
                 )?;
                 let root = scene.root.clone();
@@ -797,6 +881,94 @@ impl Label {
     }
 }
 
+struct DateTile {
+    visual: ContainerVisual,
+    length: f32,
+    icon: f32,
+    padding: f32,
+}
+
+impl DateTile {
+    fn build(
+        gfx: &Gfx,
+        theme: Theme,
+        scale: f32,
+        edge: DockEdge,
+        layout_height: f32,
+        input: DateInput<'_>,
+    ) -> Result<Self> {
+        let c = &gfx.compositor;
+        let icon = input.icon;
+        let length = date_tile_length(icon, edge);
+        let padding = (layout_height - icon) / 2.0;
+        let (width, height) = if edge.is_vertical() {
+            (icon, length)
+        } else {
+            (length, icon)
+        };
+        let visual = c.CreateContainerVisual()?;
+        visual.SetSize(v2(width, height))?;
+        let children = visual.Children()?;
+
+        let radius = (width.min(height) * 0.26).min(14.0 * scale);
+        let bg_geo = c.CreateRoundedRectangleGeometry()?;
+        bg_geo.SetOffset(v2(0.5, 0.5))?;
+        bg_geo.SetSize(v2((width - 1.0).max(1.0), (height - 1.0).max(1.0)))?;
+        bg_geo.SetCornerRadius(v2(radius, radius))?;
+        let bg_shape = c.CreateSpriteShapeWithGeometry(&bg_geo)?;
+        bg_shape.SetFillBrush(&c.CreateColorBrushWithColor(if theme.light {
+            rgba(255, 255, 255, 84)
+        } else {
+            rgba(255, 255, 255, 24)
+        })?)?;
+        bg_shape.SetStrokeBrush(&c.CreateColorBrushWithColor(if theme.light {
+            rgba(0, 0, 0, 26)
+        } else {
+            rgba(255, 255, 255, 38)
+        })?)?;
+        bg_shape.SetStrokeThickness(1.0)?;
+        let bg = c.CreateShapeVisual()?;
+        bg.SetSize(v2(width, height))?;
+        bg.Shapes()?.Append(&bg_shape)?;
+        children.InsertAtTop(&bg)?;
+
+        let ink = if theme.light { Ink::Dark } else { Ink::Light };
+        let u = (icon / 48.0).max(0.5);
+        let max_w = (width - 10.0 * u).max(1.0);
+        let (weekday, day_month) = split_date_lines(input.text);
+        let add_line = |brush: LabelBrush, y: f32, opacity: f32| -> Result<()> {
+            let sprite = c.CreateSpriteVisual()?;
+            sprite.SetBrush(&brush.brush)?;
+            sprite.SetSize(v2(brush.width, brush.height))?;
+            sprite.SetOffset(v3(((width - brush.width) / 2.0).max(0.0).round(), y.round()))?;
+            sprite.SetOpacity(opacity)?;
+            children.InsertAtTop(&sprite)?;
+            Ok(())
+        };
+        if !weekday.is_empty() {
+            let top = gfx.text_brush_fitted(&weekday, u, 10.0, true, ink, max_w)?;
+            let bottom = gfx.text_brush_fitted(&day_month, u, 13.0, true, ink, max_w)?;
+            let gap = (1.5 * u).round();
+            let block_h = top.height + gap + bottom.height;
+            let start_y = ((height - block_h) / 2.0).max(0.0);
+            let bottom_y = start_y + top.height + gap;
+            add_line(top, start_y, 0.68)?;
+            add_line(bottom, bottom_y, 0.96)?;
+        } else if !day_month.is_empty() {
+            let single = gfx.text_brush_fitted(&day_month, u, 12.5, true, ink, max_w)?;
+            let y = ((height - single.height) / 2.0).max(0.0);
+            add_line(single, y, 0.96)?;
+        }
+
+        Ok(Self {
+            visual,
+            length,
+            icon,
+            padding,
+        })
+    }
+}
+
 pub struct Scene {
     pub root: ContainerVisual,
     frame: DockFrame,
@@ -830,6 +1002,7 @@ pub struct Scene {
     indicators: Vec<Option<ShapeVisual>>,
     labels: Vec<Option<Label>>,
     remove_label: Option<Label>,
+    date_tile: Option<DateTile>,
 }
 
 impl Scene {
@@ -949,6 +1122,14 @@ impl Scene {
             labels.push(item.label.map(|label| Label::new(c, label)).transpose()?);
         }
 
+        let date_tile = input
+            .date
+            .filter(|date| !date.text.trim().is_empty())
+            .map(|date| DateTile::build(gfx, theme, scale, frame.edge, layout.height, date))
+            .transpose()?;
+        if let Some(tile) = &date_tile {
+            children.InsertAtTop(&tile.visual)?;
+        }
         let remove_label = input
             .remove_label
             .map(|label| Label::new(c, label))
@@ -984,6 +1165,7 @@ impl Scene {
             indicators,
             labels,
             remove_label,
+            date_tile,
         })
     }
 
@@ -1245,6 +1427,15 @@ impl Scene {
             && let Some(label) = &self.remove_label
         {
             label.visual.SetIsVisible(false)?;
+        }
+        if let Some(tile) = &self.date_tile {
+            let box_ = place(Rect {
+                x: fit(state.right - tile.padding - tile.length),
+                y: tile.padding,
+                width: tile.length,
+                height: tile.icon,
+            });
+            tile.visual.SetOffset(v3(fit(box_.x), fit(box_.y)))?;
         }
         Ok(())
     }

@@ -580,6 +580,7 @@ impl App {
     pub(super) fn start_menu_bar(&mut self) -> Result<()> {
         let started = Instant::now();
         self.apply_menu_bar_setting();
+        self.sync_weather();
         // Otherwise the bar shows no app name until the user switches windows.
         if let Err(error) = self.update_menu_bar_app() {
             eprintln!("muelle: barra superior: {error:#}");

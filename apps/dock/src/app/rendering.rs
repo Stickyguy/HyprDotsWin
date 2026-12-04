@@ -194,7 +194,7 @@ impl App {
             density: self.config.dock_density,
             max_scale: self.config.max_scale(),
             indicators: self.config.show_indicators,
-            weather: self.config.weather,
+            clock_date: muelle_shell::system::clock_parts().0,
             entries: self.current_entries(),
         };
         if self.stage.as_ref().is_some_and(|stage| stage.key == key) {
@@ -241,10 +241,11 @@ impl App {
             screen_width
         };
         let kinds: Vec<ItemKind> = key.entries.iter().map(|entry| entry.kind).collect();
+        let has_date = !key.clock_date.is_empty();
         let make_layout = |metrics: &Metrics| {
             let mut dock = layout(&kinds, metrics);
-            if key.weather {
-                crate::weather::reserve(&mut dock, metrics, edge);
+            if has_date {
+                crate::scene::reserve_date_tile(&mut dock, metrics, edge);
             }
             dock
         };
@@ -270,7 +271,7 @@ impl App {
             dock = make_layout(&metrics);
         }
         dock.width = dock.width.round();
-        if !key.weather {
+        if !has_date {
             dock.elastic_width = dock.width;
         }
         dock.height = dock.height.round();
@@ -395,6 +396,10 @@ impl App {
                 scale,
                 frame: window_frame,
                 remove_label: self.remove_label.as_ref(),
+                date: has_date.then_some(crate::scene::DateInput {
+                    text: &key.clock_date,
+                    icon: metrics.icon,
+                }),
             },
         )?;
         let reorder = self.stage.as_ref().and_then(|previous| {
@@ -497,6 +502,11 @@ impl App {
                 },
             },
             slide_distance: dock.height + margin + room,
+            date_length: if has_date {
+                crate::scene::date_tile_length(metrics.icon, edge)
+            } else {
+                0.0
+            },
             weather_place: None,
             layout: dock,
         };
@@ -648,13 +658,7 @@ impl App {
             && stage.reorder.is_none()
             && drag.is_none();
         let slide = self.slide.value * stage.slide_distance;
-        stage.weather_place = stage
-            .key
-            .weather
-            .then(|| {
-                crate::weather::place(stage.frame, &stage.layout, stage.icon, state.right, slide)
-            })
-            .flatten();
+        stage.weather_place = None;
         stage.scene.apply(&Frame {
             state: &state,
             hovered: self.hovered.filter(|&index| {

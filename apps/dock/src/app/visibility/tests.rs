@@ -566,6 +566,7 @@ fn native_forecast_popup_holds_autohide_ignores_foreign_events_and_closes() -> R
             bottom: -30000,
         },
         edge: DockEdge::Bottom,
+        below: false,
         scale: 1.0,
         look: Look {
             material: Material::Frosted,

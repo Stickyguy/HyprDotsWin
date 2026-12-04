@@ -91,6 +91,7 @@ impl NotchTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SystemControl {
     Clock,
+    Weather,
     Network,
     Volume,
     QuickSettings,
@@ -350,7 +351,7 @@ impl NotchView for SystemView {
         let pad = px(14.0);
         let card_w = (bounds.width - pad * 2.0).max(0.0);
 
-        // Top card: live clock (minute-synced) + date + optional system monitor readout.
+        // Top card: live clock (minute-synced) + optional Weather readout (date lives in the Dock).
         let clock_h = px(62.0);
         let clock_y = bounds.top + px(8.0);
         add_rounded_box(
@@ -369,67 +370,188 @@ impl NotchView for SystemView {
         } else {
             ctx.look.clock_time.as_str()
         };
-        let time_lbl = add_panel_text(
-            gfx,
-            layers,
-            time_text,
-            pad + px(16.0),
-            clock_y + px(12.0),
-            bounds.scale,
-            22.0,
-            true,
-            bounds.ink,
-            0.96,
-        )?;
-        if !ctx.look.clock_date.is_empty() {
+        if let Some(weather) = &ctx.look.weather {
+            let split_x = pad + (card_w * 0.40).round();
+            let time_y = if ctx.look.monitor.is_some() {
+                clock_y + px(8.0)
+            } else {
+                clock_y + px(15.0)
+            };
             add_panel_text(
                 gfx,
                 layers,
-                &ctx.look.clock_date,
-                pad + px(24.0) + time_lbl.width,
-                clock_y + px(17.0),
+                time_text,
+                pad + px(16.0),
+                time_y,
                 bounds.scale,
-                12.5,
-                false,
+                22.0,
+                true,
                 bounds.ink,
-                0.76,
+                0.96,
             )?;
-        }
-        if let Some(lines) = &ctx.look.monitor {
-            let summary = format!("{} · {}", lines[0], lines[1]);
-            add_panel_text_right(
+            if let Some(lines) = &ctx.look.monitor {
+                let summary = format!("{} · {}", lines[0], lines[1]);
+                let mon = gfx.text_brush_fitted(
+                    &summary,
+                    bounds.scale,
+                    9.5,
+                    false,
+                    bounds.ink,
+                    (split_x - pad - px(24.0)).max(px(40.0)),
+                )?;
+                add_visual(
+                    c,
+                    layers,
+                    &mon.brush.cast()?,
+                    pad + px(16.0),
+                    clock_y + px(40.0),
+                    mon.width,
+                    mon.height,
+                )?
+                .SetOpacity(0.58)?;
+            }
+            ctx.hits.push(ctx.geometry.hit(
+                pad,
+                clock_y,
+                split_x - pad,
+                clock_h,
+                IslandAction::System(SystemControl::Clock),
+            ));
+
+            add_visual(
+                c,
+                layers,
+                &c.CreateColorBrushWithColor(bounds.border)?.cast()?,
+                split_x,
+                clock_y + px(11.0),
+                px(1.0).max(1.0),
+                (clock_h - px(22.0)).max(1.0),
+            )?;
+
+            let icon_side = px(28.0);
+            let icon_x = split_x + px(12.0);
+            let icon_brush = gfx.weather_icon(weather.glyph, icon_side / 40.0)?;
+            add_visual(
+                c,
+                layers,
+                &icon_brush.cast()?,
+                icon_x,
+                clock_y + (clock_h - icon_side) / 2.0,
+                icon_side,
+                icon_side,
+            )?;
+            let text_x = icon_x + icon_side + px(8.0);
+            let text_max = (pad + card_w - px(12.0) - text_x).max(px(40.0));
+            let deg_lbl = add_panel_text(
                 gfx,
                 layers,
-                &summary,
-                pad + card_w - px(14.0),
-                clock_y + px(38.0),
+                &weather.degrees,
+                text_x,
+                clock_y + px(11.0),
                 bounds.scale,
-                10.0,
-                false,
+                16.0,
+                true,
                 bounds.ink,
-                0.58,
+                0.96,
             )?;
+            let cond_x = text_x + deg_lbl.width + px(6.0);
+            let cond_max = (pad + card_w - px(12.0) - cond_x).max(0.0);
+            if cond_max >= px(24.0) && !weather.title.is_empty() {
+                let cond = gfx.text_brush_fitted(
+                    &weather.title,
+                    bounds.scale,
+                    11.0,
+                    false,
+                    bounds.ink,
+                    cond_max,
+                )?;
+                add_visual(
+                    c,
+                    layers,
+                    &cond.brush.cast()?,
+                    cond_x,
+                    clock_y + px(15.0),
+                    cond.width,
+                    cond.height,
+                )?
+                .SetOpacity(0.84)?;
+            }
+            if !weather.subtitle.is_empty() {
+                let sub = gfx.text_brush_fitted(
+                    &weather.subtitle,
+                    bounds.scale,
+                    10.0,
+                    false,
+                    bounds.ink,
+                    text_max,
+                )?;
+                add_visual(
+                    c,
+                    layers,
+                    &sub.brush.cast()?,
+                    text_x,
+                    clock_y + px(37.0),
+                    sub.width,
+                    sub.height,
+                )?
+                .SetOpacity(0.62)?;
+            }
+            ctx.hits.push(ctx.geometry.hit(
+                split_x,
+                clock_y,
+                pad + card_w - split_x,
+                clock_h,
+                IslandAction::System(SystemControl::Weather),
+            ));
         } else {
-            add_panel_text_right(
+            add_panel_text(
                 gfx,
                 layers,
-                "Calendar & Alerts",
-                pad + card_w - px(14.0),
-                clock_y + px(38.0),
+                time_text,
+                pad + px(16.0),
+                clock_y + px(15.0),
                 bounds.scale,
-                10.0,
-                false,
+                22.0,
+                true,
                 bounds.ink,
-                0.52,
+                0.96,
             )?;
+            if let Some(lines) = &ctx.look.monitor {
+                let summary = format!("{} · {}", lines[0], lines[1]);
+                add_panel_text_right(
+                    gfx,
+                    layers,
+                    &summary,
+                    pad + card_w - px(14.0),
+                    clock_y + px(24.0),
+                    bounds.scale,
+                    10.5,
+                    false,
+                    bounds.ink,
+                    0.62,
+                )?;
+            } else {
+                add_panel_text_right(
+                    gfx,
+                    layers,
+                    "Calendar & Alerts",
+                    pad + card_w - px(14.0),
+                    clock_y + px(24.0),
+                    bounds.scale,
+                    10.5,
+                    false,
+                    bounds.ink,
+                    0.54,
+                )?;
+            }
+            ctx.hits.push(ctx.geometry.hit(
+                pad,
+                clock_y,
+                card_w,
+                clock_h,
+                IslandAction::System(SystemControl::Clock),
+            ));
         }
-        ctx.hits.push(ctx.geometry.hit(
-            pad,
-            clock_y,
-            card_w,
-            clock_h,
-            IslandAction::System(SystemControl::Clock),
-        ));
 
         // 2x3 quick-control grid reusing Muelle's existing event-driven status providers.
         let status = ctx.look.status;
@@ -551,10 +673,16 @@ pub(super) fn panel_height(tab: NotchTab, has_track: bool) -> f32 {
 }
 
 /// Compact centered notch anchor when neither music nor AI usage is active.
-pub(super) fn compact_anchor_span(bounds: Span, center: f32, scale: f32) -> Option<Span> {
+pub(super) fn compact_anchor_span(
+    bounds: Span,
+    center: f32,
+    scale: f32,
+    desired: Option<f32>,
+) -> Option<Span> {
     let px = |v: f32| (v * scale).round();
     let min_width = px(48.0);
-    let width = bounds.width().min(px(COMPACT_ANCHOR_WIDTH));
+    let target = desired.unwrap_or_else(|| px(COMPACT_ANCHOR_WIDTH));
+    let width = bounds.width().min(target);
     if width < min_width {
         return None;
     }
@@ -577,72 +705,151 @@ pub(super) fn padded_notch_span(inner: Span, bounds: Span, scale: f32) -> Span {
     }
 }
 
+/// Pre-measured compact idle notch contents (time + optional weather + minimal status)
+/// so the flush `HWND` sizes exactly to the real rendered content without clipping or waste.
+pub(super) struct PreparedClockPill {
+    time: crate::gfx::LabelBrush,
+    weather: Option<(CompositionSurfaceBrush, f32, crate::gfx::LabelBrush)>,
+    net: crate::gfx::LabelBrush,
+    battery: Option<crate::gfx::LabelBrush>,
+    privacy_color: Option<Color>,
+    gap: f32,
+    weather_gap: f32,
+    dot_size: f32,
+    content_width: f32,
+    desired_width: f32,
+}
+
+impl PreparedClockPill {
+    pub(super) fn new(gfx: &Gfx, look: &Look) -> Result<Self> {
+        let px = |v: f32| (v * look.scale).round();
+        let ink = if look.light { Ink::Dark } else { Ink::Light };
+        let time_str = if look.clock_time.is_empty() {
+            look.clock.as_str()
+        } else {
+            look.clock_time.as_str()
+        };
+        let time = gfx.text_brush_sized(time_str, look.scale, 11.5, true, ink)?;
+        let gap = px(7.0);
+        let weather_gap = px(3.0);
+        let weather = if let Some(w) = &look.weather {
+            let side = px(17.0);
+            let icon = gfx.weather_icon(w.glyph, side / 40.0)?;
+            let deg = gfx.text_brush_sized(&w.degrees, look.scale, 11.5, true, ink)?;
+            Some((icon, side, deg))
+        } else {
+            None
+        };
+        let net_char = match look.status.network {
+            Network::Wifi { .. } => '\u{E701}',
+            Network::Ethernet => glyph::ETHERNET,
+            Network::Offline => glyph::OFFLINE,
+        };
+        let net = gfx.glyph_brush(&[(net_char, 0.78)], look.scale, ink)?;
+        let battery = look
+            .battery
+            .map(|bat| {
+                gfx.text_brush_sized(&format!("{}%", bat.percent), look.scale, 10.5, false, ink)
+            })
+            .transpose()?;
+        let privacy_color = if look.status.privacy.camera {
+            Some(rgba(52, 199, 89, 255))
+        } else if look.status.privacy.microphone {
+            Some(rgba(255, 149, 0, 255))
+        } else {
+            None
+        };
+        let dot_size = if privacy_color.is_some() { px(5.0) } else { 0.0 };
+        let weather_w = weather
+            .as_ref()
+            .map_or(0.0, |(_, side, deg)| gap + *side + weather_gap + deg.width);
+        let content_width = time.width
+            + weather_w
+            + gap
+            + net.width
+            + battery.as_ref().map_or(0.0, |b| gap + b.width)
+            + if privacy_color.is_some() {
+                gap + dot_size
+            } else {
+                0.0
+            };
+        let desired_width = (content_width + px(12.0)).max(px(96.0)).ceil();
+        Ok(Self {
+            time,
+            weather,
+            net,
+            battery,
+            privacy_color,
+            gap,
+            weather_gap,
+            dot_size,
+            content_width,
+            desired_width,
+        })
+    }
+
+    pub(super) fn desired_width(&self) -> f32 {
+        self.desired_width
+    }
+}
+
 /// Compact notch contents in `notch_only` idle mode: minute-synced clock +
-/// minimal status indicator (network + optional battery/privacy).
+/// optional weather icon/temperature + minimal status indicator.
 pub(super) fn draw_compact_clock_pill(
     gfx: &Gfx,
     layers: &VisualCollection,
     geometry: IslandGeometry,
     compact_height: f32,
-    look: &Look,
+    pill: &PreparedClockPill,
 ) -> Result<()> {
     let c = &gfx.compositor;
-    let px = |v: f32| geometry.px(v);
-    let ink = geometry.ink();
-    let time_str = if look.clock_time.is_empty() {
-        look.clock.as_str()
-    } else {
-        look.clock_time.as_str()
-    };
-    let time = gfx.text_brush_fitted(
-        time_str,
-        geometry.scale,
-        11.5,
-        true,
-        ink,
-        (geometry.width - px(52.0)).max(px(32.0)),
-    )?;
-    let net_char = match look.status.network {
-        Network::Wifi { .. } => '\u{E701}',
-        Network::Ethernet => glyph::ETHERNET,
-        Network::Offline => glyph::OFFLINE,
-    };
-    let net = gfx.glyph_brush(&[(net_char, 0.78)], geometry.scale, ink)?;
-    let battery_lbl = look
-        .battery
-        .map(|bat| gfx.text_brush_sized(&format!("{}%", bat.percent), geometry.scale, 10.5, false, ink))
-        .transpose()?;
-    let gap = px(7.0);
-    let privacy_active = look.status.privacy.microphone || look.status.privacy.camera;
-    let dot_size = if privacy_active { px(5.0) } else { 0.0 };
-    let total_w = time.width
-        + gap
-        + net.width
-        + battery_lbl.as_ref().map_or(0.0, |b| gap + b.width)
-        + if privacy_active { gap + dot_size } else { 0.0 };
-    let mut x = ((geometry.width - total_w) / 2.0).max(px(6.0));
+    let mut x = ((geometry.width - pill.content_width) / 2.0).max(geometry.px(4.0));
     add_visual(
         c,
         layers,
-        &time.brush.cast()?,
+        &pill.time.brush.cast()?,
         x,
-        (compact_height - time.height) / 2.0,
-        time.width,
-        time.height,
+        (compact_height - pill.time.height) / 2.0,
+        pill.time.width,
+        pill.time.height,
     )?;
-    x += time.width + gap;
+    x += pill.time.width;
+    if let Some((icon, side, deg)) = &pill.weather {
+        x += pill.gap;
+        add_visual(
+            c,
+            layers,
+            &icon.cast()?,
+            x,
+            (compact_height - *side) / 2.0,
+            *side,
+            *side,
+        )?;
+        x += *side + pill.weather_gap;
+        add_visual(
+            c,
+            layers,
+            &deg.brush.cast()?,
+            x,
+            (compact_height - deg.height) / 2.0,
+            deg.width,
+            deg.height,
+        )?;
+        x += deg.width;
+    }
+    x += pill.gap;
     add_visual(
         c,
         layers,
-        &net.brush.cast()?,
+        &pill.net.brush.cast()?,
         x,
-        (compact_height - net.height) / 2.0,
-        net.width,
-        net.height,
+        (compact_height - pill.net.height) / 2.0,
+        pill.net.width,
+        pill.net.height,
     )?;
-    x += net.width;
-    if let Some(bat) = battery_lbl {
-        x += gap;
+    x += pill.net.width;
+    if let Some(bat) = &pill.battery {
+        x += pill.gap;
         add_visual(
             c,
             layers,
@@ -655,21 +862,16 @@ pub(super) fn draw_compact_clock_pill(
         .SetOpacity(0.8)?;
         x += bat.width;
     }
-    if privacy_active {
-        x += gap;
-        let color = if look.status.privacy.camera {
-            rgba(52, 199, 89, 255)
-        } else {
-            rgba(255, 149, 0, 255)
-        };
+    if let Some(color) = pill.privacy_color {
+        x += pill.gap;
         add_rounded_box(
             c,
             layers,
             x,
-            (compact_height - dot_size) / 2.0,
-            dot_size,
-            dot_size,
-            dot_size / 2.0,
+            (compact_height - pill.dot_size) / 2.0,
+            pill.dot_size,
+            pill.dot_size,
+            pill.dot_size / 2.0,
             color,
             None,
         )?;
@@ -1012,6 +1214,8 @@ impl MenuBar {
                 Some(target) if launcher::open(target).is_ok() => {}
                 _ => launcher::open_notifications(),
             },
+            // Handled before `click()` by `App::notch_weather_clicked` via `weather_anchor`.
+            SystemControl::Weather => {}
             SystemControl::Network => launcher::open_network_list(),
             SystemControl::Volume => {
                 if let Some(audio) = &mut self.audio {
@@ -1583,17 +1787,23 @@ mod tests {
             left: 200.0,
             right: 1400.0,
         };
-        let Some(anchor) = compact_anchor_span(wide, 960.0, 1.0) else {
+        let Some(anchor) = compact_anchor_span(wide, 960.0, 1.0, None) else {
             panic!("anchor should fit in wide bar");
         };
         assert_eq!(anchor.width(), COMPACT_ANCHOR_WIDTH);
         assert_eq!((anchor.left + anchor.right) / 2.0, 960.0);
 
+        let Some(custom) = compact_anchor_span(wide, 960.0, 1.0, Some(186.0)) else {
+            panic!("custom weather pill should fit in wide bar");
+        };
+        assert_eq!(custom.width(), 186.0);
+        assert_eq!((custom.left + custom.right) / 2.0, 960.0);
+
         let cramped = Span {
             left: 200.0,
             right: 230.0,
         };
-        assert!(compact_anchor_span(cramped, 215.0, 1.0).is_none());
+        assert!(compact_anchor_span(cramped, 215.0, 1.0, None).is_none());
     }
 
     #[test]
@@ -2000,7 +2210,6 @@ mod tests {
         assert!(bar.triggers_span.width() > 0.0);
         let look = bar.look.as_ref().context("initial look")?.clone();
         assert!(!look.clock_time.is_empty());
-        assert!(!look.clock_date.is_empty());
 
         // Collapsed HWND is flush with the pill silhouette (0 px residual side margin).
         let screen_w = look.screen.right - look.screen.left;
@@ -2010,7 +2219,26 @@ mod tests {
         assert_eq!(bar.triggers_span.left, 0.0);
         assert_eq!(bar.triggers_span.right, collapsed_w as f32);
 
+        // Setting Weather dynamically widens the flush compact HWND to fit icon + degrees,
+        // and clearing it shrinks right back to the clock-only width.
+        bar.set_visible(true)?;
+        bar.set_weather(
+            &gfx,
+            Some(super::super::WeatherSummary {
+                degrees: "24°".to_owned(),
+                title: "Despejado".to_owned(),
+                subtitle: "Ciudad de México".to_owned(),
+                glyph: crate::gfx::WeatherGlyph::Sun,
+            }),
+        )?;
+        let weather_w = bar.bounds.right - bar.bounds.left;
+        assert!(weather_w > collapsed_w && weather_w < screen_w / 2);
+        assert_eq!(bar.triggers_span.left, 0.0);
+        assert_eq!(bar.triggers_span.right, weather_w as f32);
+        let weather_look = bar.look.as_ref().context("weather look")?.clone();
+
         // Passive updates while hidden (fullscreen game) defer D2D redraws until restored.
+        bar.set_visible(false)?;
         bar.dirty_while_hidden = false;
         bar.media_changed(&gfx)?;
         assert!(bar.dirty_while_hidden);
@@ -2019,19 +2247,21 @@ mod tests {
 
         // Expanding grows the HWND to the panel width while keeping the compact pill
         // pinned to the exact same screen coordinate and all hits in HWND-local space.
-        let mut system_look = look.clone();
+        let weather_notch_screen_left = bar.bounds.left + bar.triggers_span.left as i32;
+        let mut system_look = weather_look.clone();
         system_look.panel = Some(Island::Notch(NotchTab::System));
         bar.panel = system_look.panel;
         bar.apply_look(&gfx, system_look)?;
         let expanded_w = bar.bounds.right - bar.bounds.left;
         let expanded_notch_screen_left = bar.bounds.left + bar.triggers_span.left as i32;
-        assert!(expanded_w > collapsed_w && expanded_w < screen_w);
-        assert!((expanded_notch_screen_left - collapsed_notch_screen_left).abs() <= 1);
+        assert!(expanded_w > weather_w && expanded_w < screen_w);
+        assert!((expanded_notch_screen_left - weather_notch_screen_left).abs() <= 1);
         for hit in &bar.island_hits {
             assert!(hit.bounds.0 >= 0.0 && hit.bounds.2 <= expanded_w as f32);
         }
         for control in [
             SystemControl::Clock,
+            SystemControl::Weather,
             SystemControl::Network,
             SystemControl::Volume,
             SystemControl::QuickSettings,
@@ -2046,10 +2276,28 @@ mod tests {
                 "missing system control hit {control:?}"
             );
         }
+        let weather_hit = bar
+            .island_hits
+            .iter()
+            .find(|hit| matches!(hit.action, IslandAction::System(SystemControl::Weather)))
+            .context("weather hit")?;
+        let (wx, wy) = (
+            (weather_hit.bounds.0 + weather_hit.bounds.2) / 2.0,
+            (weather_hit.bounds.1 + weather_hit.bounds.3) / 2.0,
+        );
+        let (anchor, screen, scale) = bar.weather_anchor(wx, wy).context("weather anchor")?;
+        assert_eq!(screen, look.screen);
+        assert!(scale > 0.0 && anchor.right > anchor.left && anchor.bottom > anchor.top);
 
-        // Collapsing shrinks the HWND back to the exact compact pill width.
+        // Collapsing shrinks the HWND back to the exact compact weather pill width,
+        // and clearing weather restores the original clock-only width.
         bar.dismiss_island(&gfx)?;
+        assert_eq!(bar.bounds.right - bar.bounds.left, weather_w);
+        bar.set_visible(true)?;
+        bar.set_weather(&gfx, None)?;
+        bar.set_visible(false)?;
         assert_eq!(bar.bounds.right - bar.bounds.left, collapsed_w);
+        assert!((bar.bounds.left - collapsed_notch_screen_left).abs() <= 1);
         assert!(bar.notch.timers_idle());
 
         // Switching back to classic full-width bar restores full screen width & zones cleanly.

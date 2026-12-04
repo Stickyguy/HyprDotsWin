@@ -9,28 +9,38 @@ impl App {
         let data = self.weather_popup_data(context);
         let items = items(&data, context.language);
         let r = context.anchor;
-        let (anchor, placement) = match context.edge {
-            muelle_core::frame::DockEdge::Bottom => (
+        let (anchor, placement) = if context.below {
+            (
                 POINT {
                     x: (r.left + r.right) / 2,
-                    y: r.top,
+                    y: r.bottom,
                 },
-                menu::Placement::Above,
-            ),
-            muelle_core::frame::DockEdge::Left => (
-                POINT {
-                    x: r.right,
-                    y: (r.top + r.bottom) / 2,
-                },
-                menu::Placement::Right,
-            ),
-            muelle_core::frame::DockEdge::Right => (
-                POINT {
-                    x: r.left,
-                    y: (r.top + r.bottom) / 2,
-                },
-                menu::Placement::Left,
-            ),
+                menu::Placement::Below,
+            )
+        } else {
+            match context.edge {
+                muelle_core::frame::DockEdge::Bottom => (
+                    POINT {
+                        x: (r.left + r.right) / 2,
+                        y: r.top,
+                    },
+                    menu::Placement::Above,
+                ),
+                muelle_core::frame::DockEdge::Left => (
+                    POINT {
+                        x: r.right,
+                        y: (r.top + r.bottom) / 2,
+                    },
+                    menu::Placement::Right,
+                ),
+                muelle_core::frame::DockEdge::Right => (
+                    POINT {
+                        x: r.left,
+                        y: (r.top + r.bottom) / 2,
+                    },
+                    menu::Placement::Left,
+                ),
+            }
         };
         Ok(Some(Outside::Menu(MenuRequest {
             gfx: self.gfx.clone(),

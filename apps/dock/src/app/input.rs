@@ -90,8 +90,9 @@ impl App {
         // Keep the active-area boundary aligned with the icons as they grow.
         let rise = stage.icon * (stage.magnifier.max_scale - 1.0) * self.amount.value;
         let (along, across) = stage.to_dock(point);
-        // The fixed weather card occupies the same Dock input bounds, but
-        // must never start icon magnification when Windows routes a move here.
+        // The fixed trailing tile (Date card, or legacy weather card in tests)
+        // sits inside the Dock input bounds, so keep the Dock open without magnifying apps.
+        let over_date = stage.date_length > 0.0 && along >= stage.layout.elastic_width;
         let over_weather = stage.weather_place.is_some_and(|p| {
             let start = stage
                 .to_dock(POINT {
@@ -112,7 +113,7 @@ impl App {
         }
 
         self.cursor = along;
-        let amount = if over_weather { 0.0 } else { 1.0 };
+        let amount = if over_date || over_weather { 0.0 } else { 1.0 };
         if !self.hovering || self.amount.target != amount || self.slide.target != 0.0 {
             // Every part of the reveal strip opens the Dock. The weather tail
             // holds it open without magnifying apps; it is not a pointer exit.
@@ -240,6 +241,18 @@ impl App {
         let Some(at) = self.pointer_at_click()? else {
             return Ok(());
         };
+        if self.hovered.is_none() && self.point_over_date_tile(at) {
+            self.press = Some(Press {
+                id: "__muelle_date_tile__".to_owned(),
+                at,
+                draggable: false,
+            });
+            unsafe {
+                SetCapture(self.input);
+                SetTimer(Some(self.input), DRAG_TIMER, DRAG_POLL_MS, None);
+            }
+            return Ok(());
+        }
         let Some(entry) = self.hovered.and_then(|index| self.entries.get(index)) else {
             return Ok(());
         };
@@ -303,12 +316,30 @@ impl App {
         }
     }
 
+    fn point_over_date_tile(&self, point: POINT) -> bool {
+        let Some(stage) = &self.stage else {
+            return false;
+        };
+        if stage.date_length <= 0.0 {
+            return false;
+        }
+        let (along, across) = stage.to_dock(point);
+        along >= stage.layout.elastic_width
+            && along <= stage.layout.width
+            && across >= 0.0
+            && across <= stage.layout.height
+    }
+
     /// On icon click, launches a closed app or brings its windows to the
     /// foreground. Clicking the app that is already in front minimizes it, as
     /// the Windows taskbar does; the next click brings it back.
     pub(super) fn on_click(&mut self, pressed_id: &str) -> Result<Option<Outside>> {
         let group_was_open = self.group_was_open.take();
-        if self.pointer_at_click()?.is_none() {
+        let Some(at) = self.pointer_at_click()? else {
+            return Ok(None);
+        };
+        if pressed_id == "__muelle_date_tile__" && self.point_over_date_tile(at) {
+            muelle_shell::launcher::open_notifications();
             return Ok(None);
         }
         let Some(entry) = self.hovered.and_then(|index| self.entries.get(index)) else {

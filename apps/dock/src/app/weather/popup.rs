@@ -13,20 +13,59 @@ fn now() -> i64 {
 }
 impl App {
     pub(super) fn weather_popup_context(&self) -> Option<Context> {
+        let now_inst = Instant::now();
+        if let Some((anchor, screen, scale)) = self.weather.popup_anchor {
+            return Some(Context {
+                anchor,
+                screen,
+                edge: muelle_core::frame::DockEdge::Bottom,
+                below: true,
+                scale,
+                look: crate::appearance::menu_bar(),
+                language: crate::strings::language(),
+                temperature_unit: self.config.weather_temperature_unit,
+                revision: self.weather_revision(now_inst),
+                hour: now() / 3600,
+                has_data: self.weather.service.cached(now_inst).is_some(),
+            });
+        }
         let card = self.weather.card.as_ref()?;
         let stage = self.stage.as_ref()?;
         Some(Context {
             anchor: card.key.placement.bounds,
             screen: stage.key.screen,
             edge: stage.key.edge,
+            below: false,
             scale: stage.scale,
             look: stage.key.look,
             language: card.key.language,
             temperature_unit: card.key.temperature_unit,
             revision: card.key.revision,
             hour: now() / 3600,
-            has_data: self.weather.service.cached(Instant::now()).is_some(),
+            has_data: self.weather.service.cached(now_inst).is_some(),
         })
+    }
+    pub(in crate::app) fn notch_weather_clicked(
+        &mut self,
+        anchor: RECT,
+        screen: RECT,
+        scale: f32,
+    ) -> Result<Option<Outside>> {
+        if self.config.weather_coordinates().is_none() {
+            return Ok(Some(Outside::OpenWeatherSettings));
+        }
+        let same_anchor = self.weather.popup.is_some() && self.weather.popup_anchor.is_some();
+        if same_anchor {
+            self.close_weather_popup();
+            self.render()?;
+            return Ok(None);
+        }
+        self.weather.popup_anchor = Some((anchor, screen, scale));
+        if menu::needs_native_menu() {
+            return self.accessible_weather_menu();
+        }
+        self.toggle_weather_popup()?;
+        Ok(None)
     }
     pub(super) fn weather_popup_data(&self, context: Context) -> Data {
         let selection = self
@@ -86,6 +125,7 @@ impl App {
     pub(super) fn close_weather_popup(&mut self) {
         let released = self.weather.popup.is_some();
         self.weather.popup = None;
+        self.weather.popup_anchor = None;
         if released {
             self.queue_weather_graphics_trim();
         }

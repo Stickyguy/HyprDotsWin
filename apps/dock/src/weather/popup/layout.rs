@@ -40,6 +40,7 @@ impl Layout {
         anchor: RECT,
         screen: RECT,
         edge: DockEdge,
+        below: bool,
         requested: f32,
         has_data: bool,
     ) -> Option<Self> {
@@ -47,12 +48,16 @@ impl Layout {
             return None;
         }
         let (width, height) = (400.0_f32, if has_data { 496.0_f32 } else { 188.0 });
-        // Fit into the space away from the Dock, not the whole screen.
-        // Otherwise a short/high-DPI display clamps the panel over its card.
-        let (room_width, room_height) = match edge {
-            DockEdge::Bottom => (screen.right - screen.left, anchor.top - screen.top),
-            DockEdge::Left => (screen.right - anchor.right, screen.bottom - screen.top),
-            DockEdge::Right => (anchor.left - screen.left, screen.bottom - screen.top),
+        // Fit into the space away from the anchor, not the whole screen.
+        // Otherwise a short/high-DPI display clamps the panel over its trigger.
+        let (room_width, room_height) = if below {
+            (screen.right - screen.left, screen.bottom - anchor.bottom)
+        } else {
+            match edge {
+                DockEdge::Bottom => (screen.right - screen.left, anchor.top - screen.top),
+                DockEdge::Left => (screen.right - anchor.right, screen.bottom - screen.top),
+                DockEdge::Right => (anchor.left - screen.left, screen.bottom - screen.top),
+            }
         };
         let scale = requested
             .min(room_width as f32 / (width + 24.0))
@@ -65,10 +70,14 @@ impl Layout {
             (height * scale).round() as i32,
             (10.0 * scale).round() as i32,
         );
-        let (x, y) = match edge {
-            DockEdge::Bottom => ((anchor.left + anchor.right - w) / 2, anchor.top - gap - h),
-            DockEdge::Left => (anchor.right + gap, (anchor.top + anchor.bottom - h) / 2),
-            DockEdge::Right => (anchor.left - gap - w, (anchor.top + anchor.bottom - h) / 2),
+        let (x, y) = if below {
+            ((anchor.left + anchor.right - w) / 2, anchor.bottom + gap)
+        } else {
+            match edge {
+                DockEdge::Bottom => ((anchor.left + anchor.right - w) / 2, anchor.top - gap - h),
+                DockEdge::Left => (anchor.right + gap, (anchor.top + anchor.bottom - h) / 2),
+                DockEdge::Right => (anchor.left - gap - w, (anchor.top + anchor.bottom - h) / 2),
+            }
         };
         let x = x.clamp(screen.left + gap, screen.right - gap - w);
         let y = y.clamp(screen.top + gap, screen.bottom - gap - h);
@@ -120,7 +129,7 @@ mod tests {
                         },
                     };
                     for has_data in [false, true] {
-                        let l = Layout::new(anchor, screen, edge, scale, has_data)
+                        let l = Layout::new(anchor, screen, edge, false, scale, has_data)
                             .ok_or("missing popup layout")?;
                         assert!(l.bounds.left >= screen.left && l.bounds.top >= screen.top);
                         assert!(l.bounds.right <= screen.right && l.bounds.bottom <= screen.bottom);
@@ -130,6 +139,24 @@ mod tests {
                             DockEdge::Right => assert!(l.bounds.right < anchor.left),
                         }
                     }
+                }
+                let screen = RECT {
+                    left: -w,
+                    top: -h,
+                    right: 0,
+                    bottom: 0,
+                };
+                let notch = RECT {
+                    left: -w / 2 - 90,
+                    top: -h,
+                    right: -w / 2 + 90,
+                    bottom: -h + (32.0 * scale).round() as i32,
+                };
+                for has_data in [false, true] {
+                    let l = Layout::new(notch, screen, DockEdge::Bottom, true, scale, has_data)
+                        .ok_or("missing notch popup layout")?;
+                    assert!(l.bounds.left >= screen.left && l.bounds.top > notch.bottom);
+                    assert!(l.bounds.right <= screen.right && l.bounds.bottom <= screen.bottom);
                 }
             }
         }

@@ -149,6 +149,7 @@ fn measure_weather_retained_ui_in_release() -> Result<()> {
             bottom: -30000,
         },
         edge: DockEdge::Bottom,
+        below: false,
         scale: 1.0,
         look: Look {
             material: Material::Frosted,

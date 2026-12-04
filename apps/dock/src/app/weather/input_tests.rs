@@ -38,6 +38,7 @@ fn mount(app: &mut App, edge: DockEdge) -> Result<(POINT, POINT)> {
             scale: 1.0,
             frame: local,
             remove_label: None,
+            date: None,
         },
     )?;
     app.target.SetRoot(&scene.root)?;
@@ -86,12 +87,13 @@ fn mount(app: &mut App, edge: DockEdge) -> Result<(POINT, POINT)> {
             density: app.config.dock_density,
             max_scale: 1.6,
             indicators: false,
-            weather: true,
+            clock_date: String::new(),
             entries: Vec::new(),
         },
         window_zone: zone,
         scene,
         reorder: None,
+        date_length: 0.0,
         weather_place: Some(weather),
         magnifier,
         icon: metrics.icon,

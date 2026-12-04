@@ -131,6 +131,10 @@ pub(super) fn with_app_value<T: Default>(
 pub fn menu_bar_clicked(x: f32, y: f32) {
     with_app_then("barra superior", |app| {
         if let Some(bar) = &mut app.menubar {
+            if let Some((anchor, screen, scale)) = bar.weather_anchor(x, y) {
+                bar.dismiss_island(&app.gfx)?;
+                return app.notch_weather_clicked(anchor, screen, scale);
+            }
             if let Some(anchor) = bar.input_switcher_anchor(x, y) {
                 bar.dismiss_island(&app.gfx)?;
                 return Ok(Some(Outside::InputMenu {
@@ -170,6 +174,7 @@ pub fn menu_bar_mirror_event(hwnd: HWND, event: crate::menubar::MirrorEvent) -> 
     with_app_then("barra superior en otra pantalla", |app| {
         let menu_open = app.menu_open;
         let gfx = app.gfx.clone();
+        let mut weather_click = None;
         let Some(primary) = app.menubar.as_mut() else {
             return Ok(None);
         };
@@ -189,6 +194,11 @@ pub fn menu_bar_mirror_event(hwnd: HWND, event: crate::menubar::MirrorEvent) -> 
                         bar.progress_tick(&gfx)?;
                     }
                     if !seek && !volume {
+                        if let Some(hit) = bar.weather_anchor(x, y) {
+                            bar.dismiss_island(&gfx)?;
+                            weather_click = Some(hit);
+                            return Ok(None);
+                        }
                         if let Some(anchor) = bar.input_switcher_anchor(x, y) {
                             bar.dismiss_island(&gfx)?;
                             return Ok(Some(Outside::InputMenu {
@@ -226,6 +236,9 @@ pub fn menu_bar_mirror_event(hwnd: HWND, event: crate::menubar::MirrorEvent) -> 
             }
             Ok(None)
         })?;
+        if let Some((anchor, screen, scale)) = weather_click {
+            return app.notch_weather_clicked(anchor, screen, scale);
+        }
         Ok(outside.flatten())
     });
     used
@@ -596,6 +609,14 @@ pub fn menu_bar_tick() {
             bar.tick(&app.gfx)?;
         }
         app.take_bar_cue();
+        let current_date = muelle_shell::system::clock_parts().0;
+        if app
+            .stage
+            .as_ref()
+            .is_some_and(|stage| stage.key.clock_date != current_date)
+        {
+            app.refresh_dock()?;
+        }
         Ok(())
     });
 }

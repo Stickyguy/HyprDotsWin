@@ -582,7 +582,7 @@ struct StageKey {
     density: DockDensity,
     max_scale: f32,
     indicators: bool,
-    weather: bool,
+    clock_date: String,
     entries: Vec<Entry>,
 }
 
@@ -600,6 +600,7 @@ struct Stage {
     scene: Scene,
     reorder: Option<ReorderMotion>,
     layout: Layout,
+    date_length: f32,
     weather_place: Option<crate::weather::Placement>,
     magnifier: Magnifier,
     icon: f32,
