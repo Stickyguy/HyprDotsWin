@@ -304,10 +304,16 @@ impl App {
                 crate::strings::language(),
                 self.config.weather_temperature_unit,
             );
+            let city = self
+                .config
+                .display_weather_city()
+                .map(|c| c.label.split(',').next().unwrap_or(&c.label).trim().to_owned())
+                .filter(|name| !name.is_empty());
             let summary = crate::menubar::WeatherSummary {
                 degrees: model.degrees,
                 title: model.title,
                 subtitle: model.subtitle,
+                city,
                 glyph: model.glyph,
             };
             if let Some(bar) = &mut self.menubar

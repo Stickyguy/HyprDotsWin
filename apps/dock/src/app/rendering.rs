@@ -180,6 +180,8 @@ impl App {
             .dock_monitor()
             .context("no se pudo consultar el monitor del dock")?;
         let edge = self.position();
+        let (clock_date, clock_time) = muelle_shell::system::clock_parts();
+        let has_clock = !clock_date.is_empty() || !clock_time.is_empty();
         let key = StageKey {
             edge_gap: self.config.dock_edge_gap,
             screen: monitor.screen,
@@ -194,10 +196,17 @@ impl App {
             density: self.config.dock_density,
             max_scale: self.config.max_scale(),
             indicators: self.config.show_indicators,
-            clock_date: muelle_shell::system::clock_parts().0,
+            clock_date: if has_clock {
+                "clock".to_owned()
+            } else {
+                String::new()
+            },
             entries: self.current_entries(),
         };
-        if self.stage.as_ref().is_some_and(|stage| stage.key == key) {
+        if let Some(stage) = &mut self.stage
+            && stage.key == key
+        {
+            stage.scene.set_clock(&self.gfx, &clock_time, &clock_date)?;
             return Ok(());
         }
         self.close_preview();
@@ -397,7 +406,8 @@ impl App {
                 frame: window_frame,
                 remove_label: self.remove_label.as_ref(),
                 date: has_date.then_some(crate::scene::DateInput {
-                    text: &key.clock_date,
+                    time: &clock_time,
+                    date: &clock_date,
                     icon: metrics.icon,
                 }),
             },

@@ -283,6 +283,8 @@ pub struct WeatherSummary {
     pub degrees: String,
     pub title: String,
     pub subtitle: String,
+    /// Short city name for the compact Notch pill when a city is known (no extra HTTP).
+    pub city: Option<String>,
     pub glyph: crate::gfx::WeatherGlyph,
 }
 
@@ -340,7 +342,6 @@ struct Look {
     /// as macOS does on the menu bars of the other displays.
     dim_app: bool,
     clock: String,
-    clock_time: String,
     weather: Option<WeatherSummary>,
     /// The input language indicator, when more than one is installed.
     input: Option<String>,
@@ -2959,8 +2960,11 @@ impl MenuBar {
             usage.refresh(false);
         }
         let appearance = appearance::menu_bar();
-        let (clock_date, clock_time) = system::clock_parts();
-        let clock = format!("{clock_date}  {clock_time}");
+        let clock = if self.widgets.notch_only {
+            String::new()
+        } else {
+            system::clock_text()
+        };
         let look = Look {
             tray: self
                 .tray
@@ -2982,7 +2986,6 @@ impl MenuBar {
                     .active_display
                     .is_some_and(|display| display != monitor.screen),
             clock,
-            clock_time,
             weather: self.weather.clone(),
             input: system::input_language(),
             battery: system::battery(),
@@ -3785,11 +3788,11 @@ impl MenuBar {
         let prepared_pill = (style == IslandStyle::Notch
             && look.widgets.notch_only
             && look.track.is_none())
-        .then(|| notch::PreparedClockPill::new(gfx, look))
+        .then(|| notch::PreparedClockPill::new(gfx, look, width))
         .transpose()?;
         let segments: Vec<(Island, Span)> = if style == IslandStyle::Notch {
-            // Unify Media + Notch hub into one primary segment so there is never a
-            // duplicate music player; keep AI Usage beside it in the same notch.
+            // Unify Media + Notch hub into one primary segment and center the combined
+            // `[primary | usage]` span strictly around `width / 2.0` with responsive width caps.
             let primary_kind = if look.panel == Some(Island::Music) && look.track.is_some() {
                 Island::Music
             } else {
@@ -3798,27 +3801,67 @@ impl MenuBar {
             let desired_pill = prepared_pill
                 .as_ref()
                 .map(notch::PreparedClockPill::desired_width);
-            let primary_span = if let Some(music_span) = music {
-                Some(music_span)
+            if let Some(music_span) = music {
+                // `trigger_layout` already centered `[music | usage]` together on `width / 2.0`.
+                [
+                    Some((primary_kind, music_span)),
+                    usage.map(|span| (Island::Usage, span)),
+                ]
+                .into_iter()
+                .flatten()
+                .collect()
             } else if let Some(usage_span) = usage {
-                // Place a compact idle hub anchor on the left of Usage if space permits.
+                // Re-center the combined `[primary_pill | usage]` unit around `width / 2.0`
+                // so adding the idle/weather pill beside Usage never shifts the Notch left.
                 let gap = px(8.0);
-                let hub_w = desired_pill.unwrap_or_else(|| px(108.0));
-                let left = usage_span.left - gap - hub_w;
-                (left >= notch_inner_bounds.left).then_some(Span {
-                    left,
-                    right: left + hub_w,
-                })
+                let mut hub_w = desired_pill.unwrap_or_else(|| px(108.0));
+                let mut usage_w = usage_span.width();
+                let max_inner = notch_inner_bounds.width().min((width * 0.68).round());
+                let total_desired = hub_w + gap + usage_w;
+                if total_desired > max_inner {
+                    let avail = (max_inner - gap).max(0.0);
+                    if avail >= px(104.0) {
+                        let scale_down = avail / (hub_w + usage_w);
+                        hub_w = (hub_w * scale_down).round().clamp(px(52.0), avail - px(52.0));
+                        usage_w = (avail - hub_w).max(px(52.0));
+                    } else {
+                        hub_w = 0.0;
+                        usage_w = usage_w.min(max_inner);
+                    }
+                }
+                if hub_w > 0.0 {
+                    let total_w = hub_w + gap + usage_w;
+                    let left = (width / 2.0 - total_w / 2.0)
+                        .clamp(
+                            notch_inner_bounds.left,
+                            (notch_inner_bounds.right - total_w).max(notch_inner_bounds.left),
+                        )
+                        .round();
+                    vec![
+                        (
+                            primary_kind,
+                            Span {
+                                left,
+                                right: left + hub_w,
+                            },
+                        ),
+                        (
+                            Island::Usage,
+                            Span {
+                                left: left + hub_w + gap,
+                                right: left + total_w,
+                            },
+                        ),
+                    ]
+                } else {
+                    vec![(Island::Usage, usage_span)]
+                }
             } else {
                 notch::compact_anchor_span(notch_inner_bounds, width / 2.0, look.scale, desired_pill)
-            };
-            [
-                primary_span.map(|span| (primary_kind, span)),
-                usage.map(|span| (Island::Usage, span)),
-            ]
-            .into_iter()
-            .flatten()
-            .collect()
+                    .into_iter()
+                    .map(|span| (primary_kind, span))
+                    .collect()
+            }
         } else {
             [
                 music.map(|span| (Island::Music, span)),
@@ -3835,7 +3878,7 @@ impl MenuBar {
             left: first.left,
             right: last.right,
         };
-        let screen_triggers = if style == IslandStyle::Notch {
+        let mut screen_triggers = if style == IslandStyle::Notch {
             notch::padded_notch_span(inner_span, notch_bounds, look.scale)
         } else {
             inner_span
@@ -3854,11 +3897,12 @@ impl MenuBar {
             if !open_here {
                 continue;
             }
-            let desired = px(match kind {
+            let base_logical = match kind {
                 Island::Music => 360.0,
                 Island::Usage | Island::Volume => ISLAND_EXPANDED_WIDTH,
                 Island::Notch(_) => notch::PANEL_WIDTH,
-            });
+            };
+            let desired = notch::responsive_panel_width(width, look.scale, base_logical);
             let anchor = match kind {
                 Island::Notch(_) => screen_triggers,
                 _ => span,
@@ -3881,26 +3925,62 @@ impl MenuBar {
             break;
         }
 
+        let screen_w_i32 = (look.screen.right - look.screen.left).max(1);
+        let mut seg_dx = 0.0_f32;
         let (win_left, win_right, offset_x, win_width) = if look.widgets.notch_only {
-            let (union_left, union_right, margin) =
-                if let Some((_, panel, volume)) = expanded_layout {
-                    let mut left = screen_triggers.left.min(panel.left);
-                    let mut right = screen_triggers.right.max(panel.right);
-                    if let Some(vol) = volume {
-                        left = left.min(vol.left);
-                        right = right.max(vol.right);
-                    }
-                    (left, right, px(PANEL_SHADOW_MARGIN))
-                } else {
-                    // `island_mask` already curves inward by 12 px at each shoulder,
-                    // so 0 px outer margin keeps the HWND flush with zero clipping.
-                    (screen_triggers.left, screen_triggers.right, 0.0)
-                };
-            let left_rel = (union_left - margin).max(0.0).floor();
-            let right_rel = (union_right + margin).min(width).ceil().max(left_rel + 1.0);
-            let left = look.screen.left + left_rel as i32;
-            let right = look.screen.left + right_rel as i32;
-            (left, right, left_rel, (right - left) as f32)
+            match expanded_layout {
+                None => {
+                    // Collapsed flush HWND: center strictly on monitor center with 0 px margin.
+                    let hwnd_w = (screen_triggers.width().round() as i32).clamp(1, screen_w_i32);
+                    let left = look.screen.left + (screen_w_i32 - hwnd_w) / 2;
+                    let right = left + hwnd_w;
+                    let left_rel = (left - look.screen.left) as f32;
+                    let centered_triggers = Span {
+                        left: left_rel,
+                        right: left_rel + hwnd_w as f32,
+                    };
+                    seg_dx = centered_triggers.left - screen_triggers.left;
+                    screen_triggers = centered_triggers;
+                    (left, right, left_rel, hwnd_w as f32)
+                }
+                Some((kind, panel, None)) => {
+                    // Symmetric expanded panel: center HWND strictly on monitor center so
+                    // collapsed pill and expanded panel share the exact monitor center.
+                    let margin = px(PANEL_SHADOW_MARGIN);
+                    let content_w = screen_triggers.width().max(panel.width());
+                    let hwnd_w = ((content_w + 2.0 * margin).ceil() as i32).clamp(1, screen_w_i32);
+                    let left = look.screen.left + (screen_w_i32 - hwnd_w) / 2;
+                    let right = left + hwnd_w;
+                    let left_rel = (left - look.screen.left) as f32;
+                    let center = left_rel + hwnd_w as f32 / 2.0;
+                    let trig_w = screen_triggers.width().round();
+                    let centered_triggers = Span {
+                        left: (center - trig_w / 2.0).round(),
+                        right: (center - trig_w / 2.0).round() + trig_w,
+                    };
+                    seg_dx = centered_triggers.left - screen_triggers.left;
+                    screen_triggers = centered_triggers;
+                    let panel_w = panel.width().round();
+                    let centered_panel = Span {
+                        left: (center - panel_w / 2.0).round(),
+                        right: (center - panel_w / 2.0).round() + panel_w,
+                    };
+                    expanded_layout = Some((kind, centered_panel, None));
+                    (left, right, left_rel, hwnd_w as f32)
+                }
+                Some((_, panel, Some(vol))) => {
+                    // Asymmetric side volume capsule: keep panel & triggers centered on monitor
+                    // while extending HWND cleanly to enclose the side capsule + shadow.
+                    let margin = px(PANEL_SHADOW_MARGIN);
+                    let union_left = screen_triggers.left.min(panel.left).min(vol.left);
+                    let union_right = screen_triggers.right.max(panel.right).max(vol.right);
+                    let left_rel = (union_left - margin).max(0.0).floor();
+                    let right_rel = (union_right + margin).min(width).ceil().max(left_rel + 1.0);
+                    let left = look.screen.left + left_rel as i32;
+                    let right = look.screen.left + right_rel as i32;
+                    (left, right, left_rel, (right - left) as f32)
+                }
+            }
         } else {
             (look.screen.left, look.screen.right, 0.0, width)
         };
@@ -3910,7 +3990,15 @@ impl MenuBar {
         };
         let segments: Vec<(Island, Span)> = segments
             .into_iter()
-            .map(|(kind, span)| (kind, shift(span)))
+            .map(|(kind, span)| {
+                (
+                    kind,
+                    shift(Span {
+                        left: span.left + seg_dx,
+                        right: span.right + seg_dx,
+                    }),
+                )
+            })
             .collect();
         self.triggers_span = shift(screen_triggers);
         let geometry = IslandGeometry::new(self.triggers_span, 0.0, look);

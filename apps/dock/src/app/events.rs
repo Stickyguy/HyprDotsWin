@@ -609,13 +609,9 @@ pub fn menu_bar_tick() {
             bar.tick(&app.gfx)?;
         }
         app.take_bar_cue();
-        let current_date = muelle_shell::system::clock_parts().0;
-        if app
-            .stage
-            .as_ref()
-            .is_some_and(|stage| stage.key.clock_date != current_date)
-        {
-            app.refresh_dock()?;
+        let (date, time) = muelle_shell::system::clock_parts();
+        if let Some(stage) = &mut app.stage {
+            stage.scene.set_clock(&app.gfx, &time, &date)?;
         }
         Ok(())
     });

@@ -90,7 +90,6 @@ impl NotchTab {
 /// Interactive system actions exposed inside the expanded `System` tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SystemControl {
-    Clock,
     Weather,
     Network,
     Volume,
@@ -351,116 +350,97 @@ impl NotchView for SystemView {
         let pad = px(14.0);
         let card_w = (bounds.width - pad * 2.0).max(0.0);
 
-        // Top card: live clock (minute-synced) + optional Weather readout (date lives in the Dock).
-        let clock_h = px(62.0);
-        let clock_y = bounds.top + px(8.0);
+        // Top card: live Weather + Location (clock & date live together in the Dock).
+        let top_h = px(62.0);
+        let top_y = bounds.top + px(8.0);
         add_rounded_box(
             c,
             layers,
             pad,
-            clock_y,
+            top_y,
             card_w,
-            clock_h,
+            top_h,
             px(12.0),
             bounds.control_fill,
             Some(bounds.border),
         )?;
-        let time_text = if ctx.look.clock_time.is_empty() {
-            ctx.look.clock.as_str()
-        } else {
-            ctx.look.clock_time.as_str()
-        };
+        let monitor_text = ctx
+            .look
+            .monitor
+            .as_ref()
+            .map(|lines| format!("{} · {}", lines[0], lines[1]));
         if let Some(weather) = &ctx.look.weather {
-            let split_x = pad + (card_w * 0.40).round();
-            let time_y = if ctx.look.monitor.is_some() {
-                clock_y + px(8.0)
-            } else {
-                clock_y + px(15.0)
-            };
-            add_panel_text(
-                gfx,
-                layers,
-                time_text,
-                pad + px(16.0),
-                time_y,
-                bounds.scale,
-                22.0,
-                true,
-                bounds.ink,
-                0.96,
-            )?;
-            if let Some(lines) = &ctx.look.monitor {
-                let summary = format!("{} · {}", lines[0], lines[1]);
-                let mon = gfx.text_brush_fitted(
-                    &summary,
-                    bounds.scale,
-                    9.5,
-                    false,
-                    bounds.ink,
-                    (split_x - pad - px(24.0)).max(px(40.0)),
-                )?;
-                add_visual(
-                    c,
-                    layers,
-                    &mon.brush.cast()?,
-                    pad + px(16.0),
-                    clock_y + px(40.0),
-                    mon.width,
-                    mon.height,
-                )?
-                .SetOpacity(0.58)?;
-            }
-            ctx.hits.push(ctx.geometry.hit(
-                pad,
-                clock_y,
-                split_x - pad,
-                clock_h,
-                IslandAction::System(SystemControl::Clock),
-            ));
-
-            add_visual(
-                c,
-                layers,
-                &c.CreateColorBrushWithColor(bounds.border)?.cast()?,
-                split_x,
-                clock_y + px(11.0),
-                px(1.0).max(1.0),
-                (clock_h - px(22.0)).max(1.0),
-            )?;
-
-            let icon_side = px(28.0);
-            let icon_x = split_x + px(12.0);
+            let icon_side = px(32.0);
+            let icon_x = pad + px(14.0);
             let icon_brush = gfx.weather_icon(weather.glyph, icon_side / 40.0)?;
             add_visual(
                 c,
                 layers,
                 &icon_brush.cast()?,
                 icon_x,
-                clock_y + (clock_h - icon_side) / 2.0,
+                top_y + (top_h - icon_side) / 2.0,
                 icon_side,
                 icon_side,
             )?;
-            let text_x = icon_x + icon_side + px(8.0);
-            let text_max = (pad + card_w - px(12.0) - text_x).max(px(40.0));
+            let chevron = gfx.glyph_brush(&[('\u{E76C}', 0.72)], bounds.scale, bounds.ink)?;
+            let right_edge = pad + card_w - px(14.0);
+            let chevron_x = right_edge - chevron.width;
+            add_visual(
+                c,
+                layers,
+                &chevron.brush.cast()?,
+                chevron_x,
+                top_y + (top_h - chevron.height) / 2.0,
+                chevron.width,
+                chevron.height,
+            )?
+            .SetOpacity(0.55)?;
+
+            let mut right_limit = chevron_x - px(10.0);
+            if let Some(summary) = &monitor_text {
+                let mon = gfx.text_brush_fitted(
+                    summary,
+                    bounds.scale,
+                    10.0,
+                    false,
+                    bounds.ink,
+                    (card_w * 0.34).max(px(72.0)),
+                )?;
+                let mon_x = right_limit - mon.width;
+                add_visual(
+                    c,
+                    layers,
+                    &mon.brush.cast()?,
+                    mon_x,
+                    top_y + (top_h - mon.height) / 2.0,
+                    mon.width,
+                    mon.height,
+                )?
+                .SetOpacity(0.58)?;
+                right_limit = mon_x - px(10.0);
+            }
+
+            let text_x = icon_x + icon_side + px(10.0);
+            let text_max = (right_limit - text_x).max(px(48.0));
             let deg_lbl = add_panel_text(
                 gfx,
                 layers,
                 &weather.degrees,
                 text_x,
-                clock_y + px(11.0),
+                top_y + px(10.0),
                 bounds.scale,
-                16.0,
+                19.0,
                 true,
                 bounds.ink,
                 0.96,
             )?;
-            let cond_x = text_x + deg_lbl.width + px(6.0);
-            let cond_max = (pad + card_w - px(12.0) - cond_x).max(0.0);
+            let cond_x = text_x + deg_lbl.width + px(8.0);
+            let cond_max = (right_limit - cond_x).max(0.0);
             if cond_max >= px(24.0) && !weather.title.is_empty() {
                 let cond = gfx.text_brush_fitted(
                     &weather.title,
                     bounds.scale,
-                    11.0,
+                    11.5,
                     false,
                     bounds.ink,
                     cond_max,
@@ -470,7 +450,7 @@ impl NotchView for SystemView {
                     layers,
                     &cond.brush.cast()?,
                     cond_x,
-                    clock_y + px(15.0),
+                    top_y + px(16.0),
                     cond.width,
                     cond.height,
                 )?
@@ -480,7 +460,7 @@ impl NotchView for SystemView {
                 let sub = gfx.text_brush_fitted(
                     &weather.subtitle,
                     bounds.scale,
-                    10.0,
+                    10.5,
                     false,
                     bounds.ink,
                     text_max,
@@ -490,66 +470,51 @@ impl NotchView for SystemView {
                     layers,
                     &sub.brush.cast()?,
                     text_x,
-                    clock_y + px(37.0),
+                    top_y + px(38.0),
                     sub.width,
                     sub.height,
                 )?
-                .SetOpacity(0.62)?;
+                .SetOpacity(0.64)?;
             }
             ctx.hits.push(ctx.geometry.hit(
-                split_x,
-                clock_y,
-                pad + card_w - split_x,
-                clock_h,
+                pad,
+                top_y,
+                card_w,
+                top_h,
                 IslandAction::System(SystemControl::Weather),
             ));
         } else {
             add_panel_text(
                 gfx,
                 layers,
-                time_text,
+                "System",
                 pad + px(16.0),
-                clock_y + px(15.0),
+                top_y + px(19.0),
                 bounds.scale,
-                22.0,
+                16.0,
                 true,
                 bounds.ink,
-                0.96,
+                0.92,
             )?;
-            if let Some(lines) = &ctx.look.monitor {
-                let summary = format!("{} · {}", lines[0], lines[1]);
-                add_panel_text_right(
-                    gfx,
-                    layers,
-                    &summary,
-                    pad + card_w - px(14.0),
-                    clock_y + px(24.0),
-                    bounds.scale,
-                    10.5,
-                    false,
-                    bounds.ink,
-                    0.62,
-                )?;
-            } else {
-                add_panel_text_right(
-                    gfx,
-                    layers,
-                    "Calendar & Alerts",
-                    pad + card_w - px(14.0),
-                    clock_y + px(24.0),
-                    bounds.scale,
-                    10.5,
-                    false,
-                    bounds.ink,
-                    0.54,
-                )?;
-            }
+            let right_label = monitor_text.as_deref().unwrap_or("Quick Controls");
+            add_panel_text_right(
+                gfx,
+                layers,
+                right_label,
+                pad + card_w - px(14.0),
+                top_y + px(23.0),
+                bounds.scale,
+                10.5,
+                false,
+                bounds.ink,
+                0.58,
+            )?;
             ctx.hits.push(ctx.geometry.hit(
                 pad,
-                clock_y,
+                top_y,
                 card_w,
-                clock_h,
-                IslandAction::System(SystemControl::Clock),
+                top_h,
+                IslandAction::System(SystemControl::QuickSettings),
             ));
         }
 
@@ -591,7 +556,7 @@ impl NotchView for SystemView {
         let gap = px(8.0);
         let tile_w = ((card_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
         let tile_h = px(54.0);
-        let grid_y = clock_y + clock_h + px(10.0);
+        let grid_y = top_y + top_h + px(10.0);
 
         for (index, (icon_char, label, control)) in tiles.into_iter().enumerate() {
             let col = index % cols;
@@ -672,6 +637,21 @@ pub(super) fn panel_height(tab: NotchTab, has_track: bool) -> f32 {
     }
 }
 
+/// Responsive expanded panel width adapted to monitor width and DPI.
+pub(super) fn responsive_panel_width(screen_width: f32, scale: f32, base_logical: f32) -> f32 {
+    let scale = scale.max(0.5);
+    let logical_screen = screen_width / scale;
+    let max_fit = (logical_screen - 2.0 * super::PANEL_SHADOW_MARGIN - 24.0).max(280.0);
+    let responsive = if logical_screen >= 2200.0 {
+        base_logical + 40.0
+    } else if logical_screen < 1280.0 {
+        (logical_screen * 0.38).clamp(320.0, base_logical)
+    } else {
+        base_logical
+    };
+    (responsive.min(max_fit) * scale).round()
+}
+
 /// Compact centered notch anchor when neither music nor AI usage is active.
 pub(super) fn compact_anchor_span(
     bounds: Span,
@@ -705,11 +685,17 @@ pub(super) fn padded_notch_span(inner: Span, bounds: Span, scale: f32) -> Span {
     }
 }
 
-/// Pre-measured compact idle notch contents (time + optional weather + minimal status)
-/// so the flush `HWND` sizes exactly to the real rendered content without clipping or waste.
+/// Pre-measured compact idle notch contents (weather icon + degrees + optional city +
+/// minimal status; clock lives in the Dock) so the flush `HWND` scales responsively
+/// to the real content without clipping or dead margin.
 pub(super) struct PreparedClockPill {
-    time: crate::gfx::LabelBrush,
-    weather: Option<(CompositionSurfaceBrush, f32, crate::gfx::LabelBrush)>,
+    weather: Option<(
+        CompositionSurfaceBrush,
+        f32,
+        crate::gfx::LabelBrush,
+        Option<crate::gfx::LabelBrush>,
+    )>,
+    idle_glyph: Option<crate::gfx::LabelBrush>,
     net: crate::gfx::LabelBrush,
     battery: Option<crate::gfx::LabelBrush>,
     privacy_color: Option<Color>,
@@ -721,22 +707,28 @@ pub(super) struct PreparedClockPill {
 }
 
 impl PreparedClockPill {
-    pub(super) fn new(gfx: &Gfx, look: &Look) -> Result<Self> {
+    pub(super) fn new(gfx: &Gfx, look: &Look, screen_width: f32) -> Result<Self> {
         let px = |v: f32| (v * look.scale).round();
         let ink = if look.light { Ink::Dark } else { Ink::Light };
-        let time_str = if look.clock_time.is_empty() {
-            look.clock.as_str()
-        } else {
-            look.clock_time.as_str()
-        };
-        let time = gfx.text_brush_sized(time_str, look.scale, 11.5, true, ink)?;
         let gap = px(7.0);
-        let weather_gap = px(3.0);
+        let weather_gap = px(4.0);
+        let city_max = (screen_width * 0.14).clamp(px(64.0), px(140.0));
         let weather = if let Some(w) = &look.weather {
             let side = px(17.0);
             let icon = gfx.weather_icon(w.glyph, side / 40.0)?;
             let deg = gfx.text_brush_sized(&w.degrees, look.scale, 11.5, true, ink)?;
-            Some((icon, side, deg))
+            let city = w
+                .city
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .map(|name| gfx.text_brush_fitted(name, look.scale, 11.0, false, ink, city_max))
+                .transpose()?;
+            Some((icon, side, deg, city))
+        } else {
+            None
+        };
+        let idle_glyph = if weather.is_none() {
+            Some(gfx.glyph_brush(&[(NotchTab::System.glyph(), 0.78)], look.scale, ink)?)
         } else {
             None
         };
@@ -760,12 +752,16 @@ impl PreparedClockPill {
             None
         };
         let dot_size = if privacy_color.is_some() { px(5.0) } else { 0.0 };
-        let weather_w = weather
-            .as_ref()
-            .map_or(0.0, |(_, side, deg)| gap + *side + weather_gap + deg.width);
-        let content_width = time.width
-            + weather_w
-            + gap
+        let lead_w = if let Some((_, side, deg, city)) = &weather {
+            *side
+                + weather_gap
+                + deg.width
+                + city.as_ref().map_or(0.0, |c| px(5.0) + c.width)
+        } else {
+            idle_glyph.as_ref().map_or(0.0, |g| g.width)
+        };
+        let content_width = lead_w
+            + if lead_w > 0.0 { gap } else { 0.0 }
             + net.width
             + battery.as_ref().map_or(0.0, |b| gap + b.width)
             + if privacy_color.is_some() {
@@ -773,10 +769,13 @@ impl PreparedClockPill {
             } else {
                 0.0
             };
-        let desired_width = (content_width + px(12.0)).max(px(96.0)).ceil();
+        let responsive_max = (screen_width * 0.42).max(px(120.0));
+        let desired_width = (content_width + px(14.0))
+            .clamp(px(76.0), responsive_max)
+            .ceil();
         Ok(Self {
-            time,
             weather,
+            idle_glyph,
             net,
             battery,
             privacy_color,
@@ -793,8 +792,8 @@ impl PreparedClockPill {
     }
 }
 
-/// Compact notch contents in `notch_only` idle mode: minute-synced clock +
-/// optional weather icon/temperature + minimal status indicator.
+/// Compact notch contents in `notch_only` idle mode: weather icon + degrees + city +
+/// minimal status indicator (clock lives in the Dock).
 pub(super) fn draw_compact_clock_pill(
     gfx: &Gfx,
     layers: &VisualCollection,
@@ -804,18 +803,7 @@ pub(super) fn draw_compact_clock_pill(
 ) -> Result<()> {
     let c = &gfx.compositor;
     let mut x = ((geometry.width - pill.content_width) / 2.0).max(geometry.px(4.0));
-    add_visual(
-        c,
-        layers,
-        &pill.time.brush.cast()?,
-        x,
-        (compact_height - pill.time.height) / 2.0,
-        pill.time.width,
-        pill.time.height,
-    )?;
-    x += pill.time.width;
-    if let Some((icon, side, deg)) = &pill.weather {
-        x += pill.gap;
+    if let Some((icon, side, deg, city)) = &pill.weather {
         add_visual(
             c,
             layers,
@@ -836,8 +824,34 @@ pub(super) fn draw_compact_clock_pill(
             deg.height,
         )?;
         x += deg.width;
+        if let Some(city_lbl) = city {
+            x += geometry.px(5.0);
+            add_visual(
+                c,
+                layers,
+                &city_lbl.brush.cast()?,
+                x,
+                (compact_height - city_lbl.height) / 2.0,
+                city_lbl.width,
+                city_lbl.height,
+            )?
+            .SetOpacity(0.84)?;
+            x += city_lbl.width;
+        }
+        x += pill.gap;
+    } else if let Some(idle) = &pill.idle_glyph {
+        add_visual(
+            c,
+            layers,
+            &idle.brush.cast()?,
+            x,
+            (compact_height - idle.height) / 2.0,
+            idle.width,
+            idle.height,
+        )?
+        .SetOpacity(0.76)?;
+        x += idle.width + pill.gap;
     }
-    x += pill.gap;
     add_visual(
         c,
         layers,
@@ -1210,10 +1224,6 @@ impl MenuBar {
 
     pub(super) fn notch_system_action(&mut self, gfx: &Gfx, control: SystemControl) -> Result<()> {
         match control {
-            SystemControl::Clock => match &self.clock_target {
-                Some(target) if launcher::open(target).is_ok() => {}
-                _ => launcher::open_notifications(),
-            },
             // Handled before `click()` by `App::notch_weather_clicked` via `weather_anchor`.
             SystemControl::Weather => {}
             SystemControl::Network => launcher::open_network_list(),
@@ -1807,6 +1817,20 @@ mod tests {
     }
 
     #[test]
+    fn responsive_panel_width_adapts_across_monitors_and_dpi() {
+        let narrow = responsive_panel_width(1024.0, 1.0, PANEL_WIDTH);
+        let standard = responsive_panel_width(1920.0, 1.0, PANEL_WIDTH);
+        let ultrawide = responsive_panel_width(3440.0, 1.0, PANEL_WIDTH);
+        assert!(narrow < standard);
+        assert!(standard == PANEL_WIDTH);
+        assert!(ultrawide > standard);
+        for (screen_w, scale) in [(1280.0, 1.5), (1366.0, 1.25), (1920.0, 1.25), (3840.0, 2.0)] {
+            let w = responsive_panel_width(screen_w, scale, PANEL_WIDTH);
+            assert!(w > 0.0 && w < screen_w, "width {w} must fit inside {screen_w}@{scale}");
+        }
+    }
+
+    #[test]
     fn padded_notch_span_clears_curved_shoulders_within_bounds() {
         let bounds = Span {
             left: 100.0,
@@ -2209,33 +2233,67 @@ mod tests {
         assert!(bar.zones.is_empty());
         assert!(bar.triggers_span.width() > 0.0);
         let look = bar.look.as_ref().context("initial look")?.clone();
-        assert!(!look.clock_time.is_empty());
+        // In notch_only mode, clock lives in the Dock so Notch skips minute redraws.
+        assert!(look.clock.is_empty());
 
-        // Collapsed HWND is flush with the pill silhouette (0 px residual side margin).
+        // Collapsed HWND is flush with the pill silhouette and dead-center on the monitor.
         let screen_w = look.screen.right - look.screen.left;
+        let assert_centered = |bounds: windows::Win32::Foundation::RECT, label: &str| {
+            let left_gap = bounds.left - look.screen.left;
+            let right_gap = look.screen.right - bounds.right;
+            assert!(
+                (left_gap - right_gap).abs() <= 1,
+                "{label}: expected centered HWND, left_gap={left_gap}, right_gap={right_gap}"
+            );
+        };
         let collapsed_w = bar.bounds.right - bar.bounds.left;
         let collapsed_notch_screen_left = bar.bounds.left + bar.triggers_span.left as i32;
         assert!(collapsed_w > 0 && collapsed_w < screen_w / 2);
+        assert_centered(bar.bounds, "idle collapsed");
         assert_eq!(bar.triggers_span.left, 0.0);
         assert_eq!(bar.triggers_span.right, collapsed_w as f32);
 
-        // Setting Weather dynamically widens the flush compact HWND to fit icon + degrees,
-        // and clearing it shrinks right back to the clock-only width.
+        // Setting Weather + City dynamically widens the flush compact HWND while staying dead-center.
         bar.set_visible(true)?;
         bar.set_weather(
             &gfx,
             Some(super::super::WeatherSummary {
                 degrees: "24°".to_owned(),
                 title: "Despejado".to_owned(),
-                subtitle: "Ciudad de México".to_owned(),
+                subtitle: "Monterrey, Nuevo León".to_owned(),
+                city: None,
+                glyph: crate::gfx::WeatherGlyph::Sun,
+            }),
+        )?;
+        let weather_only_w = bar.bounds.right - bar.bounds.left;
+        assert!(weather_only_w > collapsed_w && weather_only_w < screen_w / 2);
+        assert_centered(bar.bounds, "weather only collapsed");
+
+        bar.set_weather(
+            &gfx,
+            Some(super::super::WeatherSummary {
+                degrees: "24°".to_owned(),
+                title: "Despejado".to_owned(),
+                subtitle: "Monterrey, Nuevo León".to_owned(),
+                city: Some("Monterrey".to_owned()),
                 glyph: crate::gfx::WeatherGlyph::Sun,
             }),
         )?;
         let weather_w = bar.bounds.right - bar.bounds.left;
-        assert!(weather_w > collapsed_w && weather_w < screen_w / 2);
+        assert!(weather_w > weather_only_w && weather_w < screen_w / 2);
+        assert_centered(bar.bounds, "weather + city collapsed");
         assert_eq!(bar.triggers_span.left, 0.0);
         assert_eq!(bar.triggers_span.right, weather_w as f32);
         let weather_look = bar.look.as_ref().context("weather look")?.clone();
+
+        // Even with AI Usage beside the weather pill, the combined Notch stays dead-center!
+        let mut usage_look = weather_look.clone();
+        usage_look.usage_enabled = true;
+        usage_look.active_providers = super::super::ActiveProviders([true, false, false, false, false]);
+        bar.apply_look(&gfx, usage_look)?;
+        assert!(bar.bounds.right - bar.bounds.left > weather_w);
+        assert_centered(bar.bounds, "weather + usage collapsed");
+        bar.apply_look(&gfx, weather_look.clone())?;
 
         // Passive updates while hidden (fullscreen game) defer D2D redraws until restored.
         bar.set_visible(false)?;
@@ -2245,8 +2303,8 @@ mod tests {
         bar.tick(&gfx)?;
         assert!(bar.dirty_while_hidden);
 
-        // Expanding grows the HWND to the panel width while keeping the compact pill
-        // pinned to the exact same screen coordinate and all hits in HWND-local space.
+        // Expanding grows the HWND to the responsive panel width while staying dead-center
+        // and keeping all hits inside HWND-local coordinates.
         let weather_notch_screen_left = bar.bounds.left + bar.triggers_span.left as i32;
         let mut system_look = weather_look.clone();
         system_look.panel = Some(Island::Notch(NotchTab::System));
@@ -2255,12 +2313,12 @@ mod tests {
         let expanded_w = bar.bounds.right - bar.bounds.left;
         let expanded_notch_screen_left = bar.bounds.left + bar.triggers_span.left as i32;
         assert!(expanded_w > weather_w && expanded_w < screen_w);
+        assert_centered(bar.bounds, "expanded system panel");
         assert!((expanded_notch_screen_left - weather_notch_screen_left).abs() <= 1);
         for hit in &bar.island_hits {
             assert!(hit.bounds.0 >= 0.0 && hit.bounds.2 <= expanded_w as f32);
         }
         for control in [
-            SystemControl::Clock,
             SystemControl::Weather,
             SystemControl::Network,
             SystemControl::Volume,
@@ -2290,9 +2348,10 @@ mod tests {
         assert!(scale > 0.0 && anchor.right > anchor.left && anchor.bottom > anchor.top);
 
         // Collapsing shrinks the HWND back to the exact compact weather pill width,
-        // and clearing weather restores the original clock-only width.
+        // and clearing weather restores the original idle width.
         bar.dismiss_island(&gfx)?;
         assert_eq!(bar.bounds.right - bar.bounds.left, weather_w);
+        assert_centered(bar.bounds, "collapsed after dismiss");
         bar.set_visible(true)?;
         bar.set_weather(&gfx, None)?;
         bar.set_visible(false)?;

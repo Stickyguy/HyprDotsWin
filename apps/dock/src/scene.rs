@@ -357,18 +357,19 @@ pub struct SlotContent<'a> {
     pub badge: Option<&'a CompositionSurfaceBrush>,
 }
 
-/// Compact date & day tile drawn inside the Dock's trailing non-magnifying slot.
+/// Compact clock & date tile drawn inside the Dock's trailing non-magnifying slot.
 #[derive(Clone, Copy)]
 pub struct DateInput<'a> {
-    pub text: &'a str,
+    pub time: &'a str,
+    pub date: &'a str,
     pub icon: f32,
 }
 
 pub fn date_tile_length(icon: f32, edge: DockEdge) -> f32 {
-    icon * if edge.is_vertical() { 1.3 } else { 1.9 }
+    icon * if edge.is_vertical() { 1.45 } else { 2.25 }
 }
 
-/// Reserves fixed trailing space inside the Dock glass for the Date & Day tile
+/// Reserves fixed trailing space inside the Dock glass for the Clock + Date tile
 /// without altering `layout.elastic_width`, keeping app magnification and slot IDs intact.
 pub fn reserve_date_tile(layout: &mut Layout, metrics: &muelle_core::layout::Metrics, edge: DockEdge) {
     layout.width += date_tile_length(metrics.icon, edge)
@@ -379,25 +380,25 @@ pub fn reserve_date_tile(layout: &mut Layout, metrics: &muelle_core::layout::Met
         };
 }
 
-/// Splits a locale date string such as `"vie. 4 dic."` or `"Fri 4 Dec"` into
-/// `(weekday_upper, day_month)` for the two-line Dock date card.
-pub(crate) fn split_date_lines(raw: &str) -> (String, String) {
+/// Formats a locale date string such as `"vie. 4 dic."` or `"Fri 4 Dec"` into
+/// compact uppercase-weekday form (`"VIE 4 dic"`, `"FRI 4 Dec"`).
+pub(crate) fn format_dock_date(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return (String::new(), String::new());
+        return String::new();
     }
     fn clean(word: &str) -> &str {
         word.trim_end_matches('.')
     }
     let mut parts = trimmed.split_whitespace();
     let Some(first) = parts.next() else {
-        return (String::new(), String::new());
+        return String::new();
     };
     let rest: Vec<&str> = parts.map(clean).filter(|s| !s.is_empty()).collect();
     if rest.is_empty() {
-        (String::new(), clean(first).to_owned())
+        clean(first).to_owned()
     } else {
-        (clean(first).to_uppercase(), rest.join(" "))
+        format!("{} {}", clean(first).to_uppercase(), rest.join(" "))
     }
 }
 
@@ -537,18 +538,9 @@ mod attention_tests {
 
     #[test]
     fn dock_date_splits_locales_and_preserves_app_magnification_geometry() {
-        assert_eq!(
-            split_date_lines("vie. 4 dic."),
-            ("VIE".to_owned(), "4 dic".to_owned())
-        );
-        assert_eq!(
-            split_date_lines("Fri 4 Dec"),
-            ("FRI".to_owned(), "4 Dec".to_owned())
-        );
-        assert_eq!(
-            split_date_lines("12月4日"),
-            (String::new(), "12月4日".to_owned())
-        );
+        assert_eq!(format_dock_date("vie. 4 dic."), "VIE 4 dic");
+        assert_eq!(format_dock_date("Fri 4 Dec"), "FRI 4 Dec");
+        assert_eq!(format_dock_date("12月4日"), "12月4日");
         for edge in [DockEdge::Bottom, DockEdge::Left, DockEdge::Right] {
             let metrics = Metrics::DEFAULT;
             let apps = layout(&[ItemKind::Icon; 6], &metrics);
@@ -883,9 +875,15 @@ impl Label {
 
 struct DateTile {
     visual: ContainerVisual,
+    text_layer: ContainerVisual,
+    width: f32,
+    height: f32,
     length: f32,
     icon: f32,
     padding: f32,
+    light: bool,
+    shown_time: String,
+    shown_date: String,
 }
 
 impl DateTile {
@@ -932,10 +930,41 @@ impl DateTile {
         bg.Shapes()?.Append(&bg_shape)?;
         children.InsertAtTop(&bg)?;
 
-        let ink = if theme.light { Ink::Dark } else { Ink::Light };
-        let u = (icon / 48.0).max(0.5);
-        let max_w = (width - 10.0 * u).max(1.0);
-        let (weekday, day_month) = split_date_lines(input.text);
+        let text_layer = c.CreateContainerVisual()?;
+        text_layer.SetSize(v2(width, height))?;
+        children.InsertAtTop(&text_layer)?;
+
+        let mut tile = Self {
+            visual,
+            text_layer,
+            width,
+            height,
+            length,
+            icon,
+            padding,
+            light: theme.light,
+            shown_time: String::new(),
+            shown_date: String::new(),
+        };
+        tile.paint_text(gfx, input.time, input.date)?;
+        Ok(tile)
+    }
+
+    fn paint_text(&mut self, gfx: &Gfx, time: &str, date: &str) -> Result<bool> {
+        let formatted_date = format_dock_date(date);
+        let trimmed_time = time.trim();
+        if self.shown_time == trimmed_time && self.shown_date == formatted_date {
+            return Ok(false);
+        }
+        let c = &gfx.compositor;
+        let children = self.text_layer.Children()?;
+        children.RemoveAll()?;
+
+        let ink = if self.light { Ink::Dark } else { Ink::Light };
+        let u = (self.icon / 48.0).max(0.5);
+        let max_w = (self.width - 10.0 * u).max(1.0);
+        let width = self.width;
+        let height = self.height;
         let add_line = |brush: LabelBrush, y: f32, opacity: f32| -> Result<()> {
             let sprite = c.CreateSpriteVisual()?;
             sprite.SetBrush(&brush.brush)?;
@@ -945,27 +974,30 @@ impl DateTile {
             children.InsertAtTop(&sprite)?;
             Ok(())
         };
-        if !weekday.is_empty() {
-            let top = gfx.text_brush_fitted(&weekday, u, 10.0, true, ink, max_w)?;
-            let bottom = gfx.text_brush_fitted(&day_month, u, 13.0, true, ink, max_w)?;
+        if !trimmed_time.is_empty() && !formatted_date.is_empty() {
+            let top = gfx.text_brush_fitted(trimmed_time, u, 13.0, true, ink, max_w)?;
+            let bottom = gfx.text_brush_fitted(&formatted_date, u, 10.0, true, ink, max_w)?;
             let gap = (1.5 * u).round();
             let block_h = top.height + gap + bottom.height;
             let start_y = ((height - block_h) / 2.0).max(0.0);
             let bottom_y = start_y + top.height + gap;
-            add_line(top, start_y, 0.68)?;
-            add_line(bottom, bottom_y, 0.96)?;
-        } else if !day_month.is_empty() {
-            let single = gfx.text_brush_fitted(&day_month, u, 12.5, true, ink, max_w)?;
-            let y = ((height - single.height) / 2.0).max(0.0);
-            add_line(single, y, 0.96)?;
+            add_line(top, start_y, 0.96)?;
+            add_line(bottom, bottom_y, 0.68)?;
+        } else {
+            let single_text = if !trimmed_time.is_empty() {
+                trimmed_time
+            } else {
+                formatted_date.as_str()
+            };
+            if !single_text.is_empty() {
+                let single = gfx.text_brush_fitted(single_text, u, 12.5, true, ink, max_w)?;
+                let y = ((height - single.height) / 2.0).max(0.0);
+                add_line(single, y, 0.96)?;
+            }
         }
-
-        Ok(Self {
-            visual,
-            length,
-            icon,
-            padding,
-        })
+        self.shown_time = trimmed_time.to_owned();
+        self.shown_date = formatted_date;
+        Ok(true)
     }
 }
 
@@ -1124,7 +1156,7 @@ impl Scene {
 
         let date_tile = input
             .date
-            .filter(|date| !date.text.trim().is_empty())
+            .filter(|date| !date.time.trim().is_empty() || !date.date.trim().is_empty())
             .map(|date| DateTile::build(gfx, theme, scale, frame.edge, layout.height, date))
             .transpose()?;
         if let Some(tile) = &date_tile {
@@ -1227,6 +1259,15 @@ impl Scene {
             }
         }
         Ok(())
+    }
+
+    /// Updates only the 2 text sprites inside the trailing Dock clock/date card
+    /// without rebuilding the scene or disturbing open previews.
+    pub fn set_clock(&mut self, gfx: &Gfx, time: &str, date: &str) -> Result<bool> {
+        match &mut self.date_tile {
+            Some(tile) => tile.paint_text(gfx, time, date),
+            None => Ok(false),
+        }
     }
 
     pub fn set_attention(&mut self, gfx: &Gfx, pending: impl Iterator<Item = bool>) -> Result<()> {
