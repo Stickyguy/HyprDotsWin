@@ -9,7 +9,9 @@ use windows::{
     Foundation::{TimeSpan, TypedEventHandler},
     UI::{
         Color,
-        Composition::{CompositionBatchTypes, ContainerVisual, VisualCollection},
+        Composition::{
+            CompositionBatchTypes, CompositionSurfaceBrush, ContainerVisual, VisualCollection,
+        },
     },
     Win32::{
         Foundation::{HWND, LPARAM, POINT, WPARAM},
@@ -23,8 +25,9 @@ use windows::{
 use windows_numerics::{Vector2, Vector3};
 
 use super::{
-    ExitAnimation, Gfx, Island, IslandAction, IslandGeometry, IslandHit, MenuBar, Span,
-    add_panel_text, add_rounded_box, add_visual, hit_zones, rgba, set_hit_zones,
+    ExitAnimation, Gfx, Island, IslandAction, IslandGeometry, IslandHit, MediaControl, MenuBar,
+    Span, Track, add_panel_text, add_rounded_box, add_visual, clipboard, hit_zones, rgba,
+    set_hit_zones, track_title,
 };
 use crate::gfx::Ink;
 
@@ -92,11 +95,270 @@ impl ViewBounds {
     }
 }
 
+/// Live state passed into each modular notch section when rendering.
+pub(super) struct ViewContext<'a> {
+    pub bounds: ViewBounds,
+    pub geometry: IslandGeometry,
+    pub track: Option<&'a Track>,
+    pub cover: Option<&'a CompositionSurfaceBrush>,
+    pub clipboard: Option<&'a clipboard::ClipboardHistory>,
+    pub clipboard_scroll: usize,
+    pub copied_index: Option<usize>,
+    pub hits: &'a mut Vec<IslandHit>,
+}
+
 /// Contract implemented by each section rendered inside the expanded notch.
 pub(super) trait NotchView {
     fn tab(&self) -> NotchTab;
     fn content_height(&self) -> f32;
-    fn render(&self, gfx: &Gfx, layers: &VisualCollection, bounds: ViewBounds) -> Result<()>;
+    fn render(
+        &self,
+        gfx: &Gfx,
+        layers: &VisualCollection,
+        ctx: &mut ViewContext<'_>,
+    ) -> Result<()>;
+}
+
+struct MediaView;
+
+impl NotchView for MediaView {
+    fn tab(&self) -> NotchTab {
+        NotchTab::Media
+    }
+
+    fn content_height(&self) -> f32 {
+        144.0
+    }
+
+    fn render(
+        &self,
+        gfx: &Gfx,
+        layers: &VisualCollection,
+        ctx: &mut ViewContext<'_>,
+    ) -> Result<()> {
+        let bounds = ctx.bounds;
+        let c = &gfx.compositor;
+        let pad = bounds.px(14.0);
+        let card_w = (bounds.width - pad * 2.0).max(0.0);
+        let card_h = (bounds.height - bounds.px(20.0)).max(0.0);
+        let card_y = bounds.top + bounds.px(8.0);
+        add_rounded_box(
+            c,
+            layers,
+            pad,
+            card_y,
+            card_w,
+            card_h,
+            bounds.px(12.0),
+            bounds.control_fill,
+            Some(bounds.border),
+        )?;
+
+        let Some(track) = ctx.track else {
+            return render_empty_card(
+                gfx,
+                layers,
+                bounds,
+                pad,
+                card_y,
+                card_h,
+                NotchTab::Media.glyph(),
+                "Nothing playing",
+                "Play audio or video to control it from the notch",
+            );
+        };
+
+        let art_size = bounds.px(56.0);
+        let art_x = pad + bounds.px(14.0);
+        let art_y = card_y + bounds.px(14.0);
+        if let Some(cover) = ctx.cover {
+            let clip_host = c.CreateContainerVisual()?;
+            clip_host.SetSize(Vector2::new(art_size, art_size))?;
+            clip_host.SetOffset(Vector3::new(art_x.round(), art_y.round(), 0.0))?;
+            let outline = c.CreateRoundedRectangleGeometry()?;
+            outline.SetSize(Vector2::new(art_size, art_size))?;
+            let radius = bounds.px(10.0);
+            outline.SetCornerRadius(Vector2::new(radius, radius))?;
+            clip_host.SetClip(&c.CreateGeometricClipWithGeometry(&outline)?)?;
+            add_visual(
+                c,
+                &clip_host.Children()?,
+                &cover.cast()?,
+                0.0,
+                0.0,
+                art_size,
+                art_size,
+            )?;
+            layers.InsertAtTop(&clip_host)?;
+        } else {
+            let badge_fill = if bounds.light {
+                rgba(0, 0, 0, 14)
+            } else {
+                rgba(255, 255, 255, 18)
+            };
+            add_rounded_box(
+                c,
+                layers,
+                art_x,
+                art_y,
+                art_size,
+                art_size,
+                bounds.px(10.0),
+                badge_fill,
+                Some(bounds.border),
+            )?;
+            let note = gfx.glyph_brush(&[(NotchTab::Media.glyph(), 0.85)], bounds.scale, bounds.ink)?;
+            add_visual(
+                c,
+                layers,
+                &note.brush.cast()?,
+                art_x + (art_size - note.width) / 2.0,
+                art_y + (art_size - note.height) / 2.0,
+                note.width,
+                note.height,
+            )?;
+        }
+
+        let text_x = art_x + art_size + bounds.px(14.0);
+        let avail_w = (pad + card_w - text_x - bounds.px(14.0)).max(bounds.px(60.0));
+        let title = gfx.text_brush_fitted(
+            track_title(track),
+            bounds.scale,
+            13.5,
+            true,
+            bounds.ink,
+            avail_w,
+        )?;
+        let subtitle_text = if !track.artist.trim().is_empty() {
+            track.artist.as_str()
+        } else {
+            track
+                .players
+                .iter()
+                .find(|player| player.id == track.player)
+                .map(|player| player.name.as_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or("Now Playing")
+        };
+        let title_y = art_y + bounds.px(8.0);
+        add_visual(
+            c,
+            layers,
+            &title.brush.cast()?,
+            text_x,
+            title_y,
+            title.width,
+            title.height,
+        )?
+        .SetOpacity(0.95)?;
+        let artist = gfx.text_brush_fitted(
+            subtitle_text,
+            bounds.scale,
+            11.0,
+            false,
+            bounds.ink,
+            avail_w,
+        )?;
+        add_visual(
+            c,
+            layers,
+            &artist.brush.cast()?,
+            text_x,
+            title_y + bounds.px(21.0),
+            artist.width,
+            artist.height,
+        )?
+        .SetOpacity(0.68)?;
+
+        let center_x = pad + card_w / 2.0;
+        let btn_size = bounds.px(34.0);
+        let btn_y = card_y + card_h - btn_size - bounds.px(12.0);
+        for (control, glyph, enabled, offset) in [
+            (MediaControl::Previous, '\u{E892}', track.previous, -48.0),
+            (
+                MediaControl::PlayPause,
+                if track.playing {
+                    '\u{E769}'
+                } else {
+                    '\u{E768}'
+                },
+                track.toggle,
+                0.0,
+            ),
+            (MediaControl::Next, '\u{E893}', track.next, 48.0),
+        ] {
+            let x = center_x + bounds.px(offset) - btn_size / 2.0;
+            if matches!(control, MediaControl::PlayPause) {
+                let pill_fill = if bounds.light {
+                    rgba(0, 0, 0, 18)
+                } else {
+                    rgba(255, 255, 255, 28)
+                };
+                add_rounded_box(
+                    c,
+                    layers,
+                    x,
+                    btn_y,
+                    btn_size,
+                    btn_size,
+                    btn_size / 2.0,
+                    pill_fill,
+                    Some(bounds.border),
+                )?;
+            }
+            let symbol = gfx.glyph_brush(&[(glyph, 1.0)], bounds.scale, bounds.ink)?;
+            add_visual(
+                c,
+                layers,
+                &symbol.brush.cast()?,
+                x + (btn_size - symbol.width) / 2.0,
+                btn_y + (btn_size - symbol.height) / 2.0,
+                symbol.width,
+                symbol.height,
+            )?
+            .SetOpacity(if enabled { 1.0 } else { 0.30 })?;
+            if enabled {
+                ctx.hits.push(ctx.geometry.hit(
+                    x,
+                    btn_y,
+                    btn_size,
+                    btn_size,
+                    IslandAction::Media(control),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ClipboardView;
+
+impl NotchView for ClipboardView {
+    fn tab(&self) -> NotchTab {
+        NotchTab::Clipboard
+    }
+
+    fn content_height(&self) -> f32 {
+        clipboard::CONTENT_HEIGHT
+    }
+
+    fn render(
+        &self,
+        gfx: &Gfx,
+        layers: &VisualCollection,
+        ctx: &mut ViewContext<'_>,
+    ) -> Result<()> {
+        clipboard::draw_tab(
+            gfx,
+            layers,
+            ctx.geometry,
+            ctx.bounds,
+            ctx.clipboard,
+            ctx.clipboard_scroll,
+            ctx.copied_index,
+            ctx.hits,
+        )
+    }
 }
 
 struct PlaceholderView {
@@ -115,14 +377,19 @@ impl NotchView for PlaceholderView {
         self.height
     }
 
-    fn render(&self, gfx: &Gfx, layers: &VisualCollection, bounds: ViewBounds) -> Result<()> {
-        let c = &gfx.compositor;
-        let pad = bounds.px(16.0);
+    fn render(
+        &self,
+        gfx: &Gfx,
+        layers: &VisualCollection,
+        ctx: &mut ViewContext<'_>,
+    ) -> Result<()> {
+        let bounds = ctx.bounds;
+        let pad = bounds.px(14.0);
         let card_w = (bounds.width - pad * 2.0).max(0.0);
         let card_h = (bounds.height - bounds.px(20.0)).max(0.0);
         let card_y = bounds.top + bounds.px(8.0);
         add_rounded_box(
-            c,
+            &gfx.compositor,
             layers,
             pad,
             card_y,
@@ -132,80 +399,97 @@ impl NotchView for PlaceholderView {
             bounds.control_fill,
             Some(bounds.border),
         )?;
-
-        let badge = bounds.px(34.0);
-        let badge_x = pad + bounds.px(16.0);
-        let badge_y = card_y + (card_h - badge) / 2.0;
-        let badge_fill = if bounds.light {
-            rgba(0, 0, 0, 14)
-        } else {
-            rgba(255, 255, 255, 18)
-        };
-        add_rounded_box(
-            c,
-            layers,
-            badge_x,
-            badge_y,
-            badge,
-            badge,
-            bounds.px(10.0),
-            badge_fill,
-            None,
-        )?;
-        let icon = gfx.glyph_brush(&[(self.tab.glyph(), 0.9)], bounds.scale, bounds.ink)?;
-        add_visual(
-            c,
-            layers,
-            &icon.brush.cast()?,
-            badge_x + (badge - icon.width) / 2.0,
-            badge_y + (badge - icon.height) / 2.0,
-            icon.width,
-            icon.height,
-        )?;
-
-        let text_x = badge_x + badge + bounds.px(14.0);
-        let title_y = card_y + card_h / 2.0 - bounds.px(18.0);
-        add_panel_text(
+        render_empty_card(
             gfx,
             layers,
+            bounds,
+            pad,
+            card_y,
+            card_h,
+            self.tab.glyph(),
             self.title,
-            text_x,
-            title_y,
-            bounds.scale,
-            13.5,
-            true,
-            bounds.ink,
-            0.94,
-        )?;
-        add_panel_text(
-            gfx,
-            layers,
             self.hint,
-            text_x,
-            title_y + bounds.px(20.0),
-            bounds.scale,
-            11.0,
-            false,
-            bounds.ink,
-            0.62,
-        )?;
-        Ok(())
+        )
     }
 }
 
-static MEDIA_VIEW: PlaceholderView = PlaceholderView {
-    tab: NotchTab::Media,
-    height: 128.0,
-    title: "Media Controls",
-    hint: "Now playing & quick transport controls",
-};
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared icon-and-copy card layout for empty states"
+)]
+fn render_empty_card(
+    gfx: &Gfx,
+    layers: &VisualCollection,
+    bounds: ViewBounds,
+    pad: f32,
+    card_y: f32,
+    card_h: f32,
+    glyph: char,
+    title: &str,
+    hint: &str,
+) -> Result<()> {
+    let c = &gfx.compositor;
+    let badge = bounds.px(34.0);
+    let badge_x = pad + bounds.px(16.0);
+    let badge_y = card_y + (card_h - badge) / 2.0;
+    let badge_fill = if bounds.light {
+        rgba(0, 0, 0, 14)
+    } else {
+        rgba(255, 255, 255, 18)
+    };
+    add_rounded_box(
+        c,
+        layers,
+        badge_x,
+        badge_y,
+        badge,
+        badge,
+        bounds.px(10.0),
+        badge_fill,
+        None,
+    )?;
+    let icon = gfx.glyph_brush(&[(glyph, 0.9)], bounds.scale, bounds.ink)?;
+    add_visual(
+        c,
+        layers,
+        &icon.brush.cast()?,
+        badge_x + (badge - icon.width) / 2.0,
+        badge_y + (badge - icon.height) / 2.0,
+        icon.width,
+        icon.height,
+    )?;
 
-static CLIPBOARD_VIEW: PlaceholderView = PlaceholderView {
-    tab: NotchTab::Clipboard,
-    height: 148.0,
-    title: "Clipboard History",
-    hint: "Recent text & image snippets live here",
-};
+    let text_x = badge_x + badge + bounds.px(14.0);
+    let title_y = card_y + card_h / 2.0 - bounds.px(18.0);
+    add_panel_text(
+        gfx,
+        layers,
+        title,
+        text_x,
+        title_y,
+        bounds.scale,
+        13.5,
+        true,
+        bounds.ink,
+        0.94,
+    )?;
+    add_panel_text(
+        gfx,
+        layers,
+        hint,
+        text_x,
+        title_y + bounds.px(20.0),
+        bounds.scale,
+        11.0,
+        false,
+        bounds.ink,
+        0.62,
+    )?;
+    Ok(())
+}
+
+static MEDIA_VIEW: MediaView = MediaView;
+static CLIPBOARD_VIEW: ClipboardView = ClipboardView;
 
 static FILE_SHELF_VIEW: PlaceholderView = PlaceholderView {
     tab: NotchTab::FileShelf,
@@ -306,12 +590,21 @@ pub(super) fn draw_compact_hub_button(
 }
 
 /// Renders the segmented tab bar and the active `NotchView` inside the expanded popup.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Notch panel coordinates tab bar, media snapshot, clipboard state and hits"
+)]
 pub(super) fn draw_panel(
     gfx: &Gfx,
     layers: &VisualCollection,
     geometry: IslandGeometry,
     height: f32,
     active: NotchTab,
+    track: Option<&Track>,
+    cover: Option<&CompositionSurfaceBrush>,
+    clipboard: Option<&clipboard::ClipboardHistory>,
+    clipboard_scroll: usize,
+    copied_index: Option<usize>,
     hits: &mut Vec<IslandHit>,
 ) -> Result<()> {
     let c = &gfx.compositor;
@@ -396,10 +689,8 @@ pub(super) fn draw_panel(
 
     let view = view_for(active);
     debug_assert_eq!(view.tab(), active);
-    view.render(
-        gfx,
-        layers,
-        ViewBounds {
+    let mut ctx = ViewContext {
+        bounds: ViewBounds {
             width: geometry.width,
             top: header_h + px(2.0),
             height: (height - header_h - px(2.0)).max(0.0),
@@ -409,12 +700,23 @@ pub(super) fn draw_panel(
             control_fill: geometry.control_fill(),
             border: geometry.border(),
         },
-    )
+        geometry,
+        track,
+        cover,
+        clipboard,
+        clipboard_scroll,
+        copied_index,
+        hits,
+    };
+    view.render(gfx, layers, &mut ctx)
 }
 
 #[derive(Default)]
 pub(super) struct NotchState {
     pub(super) tab: NotchTab,
+    pub(super) clipboard_scroll: usize,
+    pub(super) copied_index: Option<usize>,
+    copied_timer: bool,
     hover_target: Option<Island>,
     hover_timer: bool,
     opened_by_hover_at: Option<Instant>,
@@ -432,7 +734,7 @@ impl NotchState {
 
     #[cfg(test)]
     pub(super) fn timers_idle(&self) -> bool {
-        !self.hover_timer && !self.collapse_timer && !self.collapsing
+        !self.hover_timer && !self.collapse_timer && !self.copied_timer && !self.collapsing
     }
 }
 
@@ -566,11 +868,115 @@ impl MenuBar {
         kill_timer_flag(self.hwnd, COLLAPSE_TIMER, &mut self.notch.collapse_timer);
     }
 
+    pub(super) fn notch_cancel_copied_feedback(&mut self) {
+        self.notch.copied_index = None;
+        kill_timer_flag(
+            self.hwnd,
+            clipboard::FEEDBACK_TIMER,
+            &mut self.notch.copied_timer,
+        );
+    }
+
     pub(super) fn notch_cleanup(&mut self) {
         self.notch_cancel_hover();
         self.notch_cancel_collapse();
+        self.notch_cancel_copied_feedback();
         self.notch.popup_host = None;
         self.notch.opened_by_hover_at = None;
+    }
+
+    /// Handled on `WM_CLIPBOARDUPDATE` (primary bar only). Updates the in-memory
+    /// ring buffer without redrawing unless the Clipboard tab is currently open.
+    pub fn clipboard_changed(&mut self, gfx: &Gfx) -> Result<()> {
+        let Some(history) = &mut self.clipboard else {
+            return Ok(());
+        };
+        if !history.capture_from_os(self.hwnd) {
+            return Ok(());
+        }
+        let max_scroll = history.max_scroll();
+        self.notch.clipboard_scroll = self.notch.clipboard_scroll.min(max_scroll);
+        if self.panel == Some(Island::Notch(NotchTab::Clipboard)) {
+            self.notch_cancel_copied_feedback();
+            self.refresh(gfx)?;
+        } else {
+            self.sync_mirrors(gfx);
+        }
+        Ok(())
+    }
+
+    /// Copies the clicked clipboard history item back to Windows and flashes a
+    /// brief confirmation badge via a one-shot timer.
+    pub(super) fn notch_copy_clipboard(&mut self, gfx: &Gfx, index: usize) -> Result<()> {
+        let Some(history) = &mut self.clipboard else {
+            return Ok(());
+        };
+        if !history.copy_to_os(self.hwnd, index) {
+            return Ok(());
+        }
+        self.notch.copied_index = Some(index);
+        // SAFETY: One-shot timer for the brief "Copied" badge; cancelled on tick/close.
+        self.notch.copied_timer = unsafe {
+            SetTimer(
+                Some(self.hwnd),
+                clipboard::FEEDBACK_TIMER,
+                clipboard::FEEDBACK_MS,
+                None,
+            ) != 0
+        };
+        self.refresh(gfx)
+    }
+
+    /// Clears the temporary "Copied" confirmation badge after `FEEDBACK_MS`.
+    pub fn clipboard_feedback_tick(&mut self, gfx: &Gfx) -> Result<()> {
+        let had_badge = self.notch.copied_index.is_some();
+        self.notch_cancel_copied_feedback();
+        if had_badge && self.panel == Some(Island::Notch(NotchTab::Clipboard)) {
+            self.refresh(gfx)?;
+        }
+        Ok(())
+    }
+
+    /// Scrolls the Clipboard history list with the mouse wheel when visible.
+    pub(super) fn scroll_clipboard_at(
+        &mut self,
+        gfx: &Gfx,
+        point: POINT,
+        delta: i16,
+    ) -> Result<bool> {
+        if self.panel != Some(Island::Notch(NotchTab::Clipboard))
+            || !self.visible
+            || (self.auto_hide && !self.revealed)
+            || delta == 0
+        {
+            return Ok(false);
+        }
+        let x = (point.x - self.bounds.left) as f32;
+        let zones = hit_zones(self.hwnd.0 as isize);
+        let in_panel = x >= self.panel_span.left
+            && x < self.panel_span.right
+            && point.y >= self.bounds.bottom
+            && point.y < zones.panel_bottom;
+        if !in_panel {
+            return Ok(false);
+        }
+        let max_scroll = self
+            .clipboard
+            .as_ref()
+            .map_or(0, clipboard::ClipboardHistory::max_scroll);
+        if max_scroll == 0 {
+            return Ok(false);
+        }
+        let next = if delta < 0 {
+            (self.notch.clipboard_scroll + 1).min(max_scroll)
+        } else {
+            self.notch.clipboard_scroll.saturating_sub(1)
+        };
+        if next != self.notch.clipboard_scroll {
+            self.notch.clipboard_scroll = next;
+            self.refresh(gfx)?;
+        }
+        Ok(true)
     }
 
     /// Creates a GPU-animatable host for the expanded popup and runs the expand
@@ -696,6 +1102,9 @@ impl MenuBar {
     pub(super) fn notch_select_tab(&mut self, gfx: &Gfx, tab: NotchTab) -> Result<()> {
         self.notch_cancel_hover();
         self.notch_cancel_collapse();
+        if tab != NotchTab::Clipboard {
+            self.notch_cancel_copied_feedback();
+        }
         self.notch.opened_by_hover_at = None;
         self.notch.tab = tab;
         self.panel = Some(Island::Notch(tab));
@@ -707,6 +1116,7 @@ impl MenuBar {
     /// immediate `refresh`.
     pub(super) fn notch_start_collapse(&mut self, gfx: &Gfx) -> Result<bool> {
         self.notch_cancel_hover();
+        self.notch_cancel_copied_feedback();
         self.notch.opened_by_hover_at = None;
         if !self.visible || !system::animations_enabled() {
             self.notch_cancel_collapse();
@@ -906,6 +1316,94 @@ mod tests {
         assert_eq!(bar.visual_height, bar_height);
         assert!(bar.outside_click_hook.is_none());
         assert!(!bar.progress_timer);
+        assert!(bar.notch.timers_idle());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires Windows desktop composition; keeps the bar hidden and never touches OS clipboard"]
+    fn native_media_and_clipboard_tabs_render_controls_and_rows() -> Result<()> {
+        use anyhow::Context;
+        use windows::Win32::System::WinRT::{
+            CreateDispatcherQueueController, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
+            DispatcherQueueOptions,
+        };
+
+        // SAFETY: Initializes the test thread's WinRT dispatcher queue.
+        let _queue = unsafe {
+            CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            })?
+        };
+        let gfx = Gfx::new()?;
+        let mut bar = MenuBar::create(
+            &gfx,
+            false,
+            false,
+            false,
+            super::super::MenuBarWidgets::default(),
+        )?;
+        bar.set_visible(false)?;
+
+        // Seed synthetic clipboard history without reading/writing the OS clipboard.
+        if let Some(history) = &mut bar.clipboard {
+            for i in 1..=7 {
+                history.push(&format!("snippet {i}"));
+            }
+        }
+
+        // Open Media tab with a synthetic SMTC track (title, artist, artwork, controls).
+        let mut look = bar.look.clone().context("initial look")?;
+        look.track = Some(Track::test_fixture());
+        look.panel = Some(Island::Notch(NotchTab::Media));
+        bar.panel = look.panel;
+        bar.apply_look(&gfx, look.clone())?;
+
+        assert!(bar.cover.is_some());
+        for expected in [
+            MediaControl::Previous,
+            MediaControl::PlayPause,
+            MediaControl::Next,
+        ] {
+            assert!(bar.island_hits.iter().any(|hit| matches!(
+                hit.action,
+                IslandAction::Media(control)
+                    if std::mem::discriminant(&control) == std::mem::discriminant(&expected)
+            )));
+        }
+
+        // Switch to Clipboard tab and verify visible rows + scroll offset.
+        look.panel = Some(Island::Notch(NotchTab::Clipboard));
+        bar.panel = look.panel;
+        bar.notch.clipboard_scroll = 0;
+        look.clipboard_view = bar.clipboard_view_key();
+        bar.apply_look(&gfx, look.clone())?;
+        let visible_rows: Vec<usize> = bar
+            .island_hits
+            .iter()
+            .filter_map(|hit| match hit.action {
+                IslandAction::CopyClipboard(idx) => Some(idx),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(visible_rows, vec![0, 1, 2, 3, 4]);
+
+        bar.notch.clipboard_scroll = 2;
+        look.clipboard_view = bar.clipboard_view_key();
+        bar.apply_look(&gfx, look)?;
+        let scrolled_rows: Vec<usize> = bar
+            .island_hits
+            .iter()
+            .filter_map(|hit| match hit.action {
+                IslandAction::CopyClipboard(idx) => Some(idx),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(scrolled_rows, vec![2, 3, 4, 5, 6]);
+
+        bar.dismiss_island(&gfx)?;
         assert!(bar.notch.timers_idle());
         Ok(())
     }

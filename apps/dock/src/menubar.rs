@@ -17,6 +17,8 @@
 //! and volume changes arrive through separate notifications; nothing polls.
 
 use anyhow::Result;
+#[path = "menubar/clipboard.rs"]
+mod clipboard;
 #[path = "menubar/keyboard.rs"]
 mod keyboard;
 #[path = "menubar/notch.rs"]
@@ -327,6 +329,7 @@ struct Look {
     panel: Option<Island>,
     usage_refreshing: bool,
     track: Option<Track>,
+    clipboard_view: (u64, usize, Option<usize>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -447,6 +450,7 @@ struct VolumeTrack {
 enum IslandAction {
     Toggle(Island),
     SelectTab(notch::NotchTab),
+    CopyClipboard(usize),
     Media(MediaControl),
     Player(u64),
     Volume(VolumeTrack),
@@ -682,6 +686,7 @@ pub struct MenuBar {
     suppress_volume_release: bool,
     panel: Option<Island>,
     notch: notch::NotchState,
+    clipboard: Option<clipboard::ClipboardHistory>,
     visual_height: i32,
     triggers_span: Span,
     panel_span: Span,
@@ -738,6 +743,7 @@ pub enum MirrorEvent {
     ProgressTick,
     NotchHoverTick,
     FinishNotchCollapse(Option<usize>),
+    ClipboardFeedbackTick,
     Dismiss,
 }
 
@@ -785,6 +791,7 @@ unsafe extern "system" fn mirror_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         WM_TIMER if w.0 == PROGRESS_TIMER => MirrorEvent::ProgressTick,
         WM_TIMER if w.0 == notch::HOVER_TIMER => MirrorEvent::NotchHoverTick,
         WM_TIMER if w.0 == notch::COLLAPSE_TIMER => MirrorEvent::FinishNotchCollapse(None),
+        WM_TIMER if w.0 == clipboard::FEEDBACK_TIMER => MirrorEvent::ClipboardFeedbackTick,
         HIDE_ANIMATION_DONE => MirrorEvent::FinishHide(Some(w.0)),
         notch::COLLAPSE_DONE => MirrorEvent::FinishNotchCollapse(Some(w.0)),
         DISMISS_ISLAND => MirrorEvent::Dismiss,
@@ -872,6 +879,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         WM_TIMER if w.0 == MONITOR_TIMER => app::menu_bar_monitor_tick(),
         WM_TIMER if w.0 == notch::HOVER_TIMER => app::menu_bar_notch_hover_tick(),
         WM_TIMER if w.0 == notch::COLLAPSE_TIMER => app::menu_bar_finish_notch_collapse(None),
+        WM_TIMER if w.0 == clipboard::FEEDBACK_TIMER => app::menu_bar_clipboard_feedback_tick(),
         WM_CAPTURECHANGED => {
             // Avoid reentering the app borrow inside Set/ReleaseCapture.
             unsafe {
@@ -887,6 +895,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         WM_TIMER if w.0 == HIDE_ANIMATION_TIMER => app::menu_bar_finish_hide(None),
         HIDE_ANIMATION_DONE => app::menu_bar_finish_hide(Some(w.0)),
         notch::COLLAPSE_DONE => app::menu_bar_finish_notch_collapse(Some(w.0)),
+        clipboard::WM_CLIPBOARDUPDATE => app::menu_bar_clipboard_changed(),
         DISMISS_ISLAND => app::menu_bar_dismiss_island(),
         REGISTRY_CHANGED => app::menu_bar_registry_changed(),
         ACCESSORIES_CHANGED => app::menu_bar_accessories_changed(),
@@ -1531,6 +1540,7 @@ impl MenuBar {
             suppress_volume_release: false,
             panel: None,
             notch: notch::NotchState::default(),
+            clipboard: primary.then(|| clipboard::ClipboardHistory::listen(hwnd)),
             visual_height: 0,
             triggers_span: Span::default(),
             panel_span: Span::default(),
@@ -1734,6 +1744,7 @@ impl MenuBar {
 
     /// Draws the primary bar's `look` on this copy's display.
     fn follow(&mut self, gfx: &Gfx, primary: &Look, active: Option<RECT>) -> Result<()> {
+        let clipboard_view = self.clipboard_view_key();
         let Some(mirror) = &mut self.mirror else {
             return Ok(());
         };
@@ -1749,6 +1760,7 @@ impl MenuBar {
         look.scale = monitor.scale;
         // Its own popup, if open there.
         look.panel = self.panel;
+        look.clipboard_view = clipboard_view;
         look.dim_app = active.is_some_and(|active| active != display);
         mirror.source = Some(look.clone());
         // Whether there is a volume to slide, as on the primary bar.
@@ -1789,11 +1801,13 @@ impl MenuBar {
         bar.audio = self.audio.take();
         bar.usage = self.usage.take();
         bar.tray = self.tray.take();
+        bar.clipboard = self.clipboard.take();
         let result = action(bar);
         self.media = bar.media.take();
         self.audio = bar.audio.take();
         self.usage = bar.usage.take();
         self.tray = bar.tray.take();
+        self.clipboard = bar.clipboard.take();
         result
     }
 
@@ -2540,6 +2554,9 @@ impl MenuBar {
                 IslandAction::SelectTab(tab) => {
                     return self.notch_select_tab(gfx, tab);
                 }
+                IslandAction::CopyClipboard(index) => {
+                    return self.notch_copy_clipboard(gfx, index);
+                }
                 IslandAction::Refresh => {
                     if let Some(usage) = &mut self.usage {
                         usage.refresh(true);
@@ -2665,12 +2682,27 @@ impl MenuBar {
         Ok(())
     }
 
+    fn clipboard_view_key(&self) -> (u64, usize, Option<usize>) {
+        if self.panel == Some(Island::Notch(notch::NotchTab::Clipboard)) {
+            (
+                self.clipboard
+                    .as_ref()
+                    .map_or(0, clipboard::ClipboardHistory::revision),
+                self.notch.clipboard_scroll,
+                self.notch.copied_index,
+            )
+        } else {
+            (0, 0, None)
+        }
+    }
+
     /// Redraws the bar if anything it shows has changed.
     pub fn refresh(&mut self, gfx: &Gfx) -> Result<()> {
         if let Some(mirror) = &self.mirror {
             return match mirror.source.clone() {
                 Some(mut look) => {
                     look.panel = self.panel;
+                    look.clipboard_view = self.clipboard_view_key();
                     self.apply_look(gfx, look)
                 }
                 None => Ok(()),
@@ -2736,6 +2768,7 @@ impl MenuBar {
             panel: self.panel,
             usage_refreshing: self.usage.as_ref().is_some_and(UsageMonitor::is_refreshing),
             track,
+            clipboard_view: self.clipboard_view_key(),
         };
         self.apply_look(gfx, look)
     }
@@ -3675,9 +3708,19 @@ impl MenuBar {
                 Island::Usage => {
                     self.draw_usage_panel(gfx, &content, geometry, height, look, &providers)?
                 }
-                Island::Notch(tab) => {
-                    notch::draw_panel(gfx, &content, geometry, height, tab, &mut self.island_hits)?
-                }
+                Island::Notch(tab) => notch::draw_panel(
+                    gfx,
+                    &content,
+                    geometry,
+                    height,
+                    tab,
+                    look.track.as_ref(),
+                    cover.as_ref(),
+                    self.clipboard.as_ref(),
+                    self.notch.clipboard_scroll,
+                    self.notch.copied_index,
+                    &mut self.island_hits,
+                )?,
                 Island::Volume => {}
             }
         }
@@ -4429,6 +4472,13 @@ impl MenuBar {
         }
         self.queue_volume(span, y);
         self.paint_volume_preview(gfx)
+    }
+
+    pub fn scroll_at(&mut self, gfx: &Gfx, point: POINT, delta: i16) -> Result<bool> {
+        if self.scroll_clipboard_at(gfx, point, delta)? {
+            return Ok(true);
+        }
+        self.scroll_usage_at(point, delta)
     }
 
     pub fn scroll_usage_at(&mut self, point: POINT, delta: i16) -> Result<bool> {
@@ -5420,6 +5470,7 @@ fn draw_bubble_player(
 impl Drop for MenuBar {
     fn drop(&mut self) {
         self.notch_cleanup();
+        self.clipboard = None;
         self.tray_registry = None;
         self.tray = None;
         self.keyboard = None;

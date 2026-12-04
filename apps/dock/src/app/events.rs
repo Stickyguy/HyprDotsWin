@@ -207,13 +207,14 @@ pub fn menu_bar_mirror_event(hwnd: HWND, event: crate::menubar::MirrorEvent) -> 
                 MirrorEvent::CheckPointer if !menu_open => bar.check_pointer(&gfx)?,
                 MirrorEvent::CheckPointer => {}
                 MirrorEvent::FinishHide(epoch) => bar.finish_hide(&gfx, epoch)?,
-                MirrorEvent::Scroll(point, delta) => used = bar.scroll_usage_at(point, delta)?,
+                MirrorEvent::Scroll(point, delta) => used = bar.scroll_at(&gfx, point, delta)?,
                 MirrorEvent::VolumeFlush => bar.flush_volume()?,
                 MirrorEvent::ProgressTick => bar.progress_tick(&gfx)?,
                 MirrorEvent::NotchHoverTick => bar.notch_hover_tick(&gfx)?,
                 MirrorEvent::FinishNotchCollapse(epoch) => {
                     bar.finish_notch_collapse(&gfx, epoch)?
                 }
+                MirrorEvent::ClipboardFeedbackTick => bar.clipboard_feedback_tick(&gfx)?,
                 MirrorEvent::Dismiss => bar.dismiss_island(&gfx)?,
             }
             Ok(None)
@@ -235,8 +236,8 @@ pub fn menu_bar_slider_press(x: f32, y: f32) {
 }
 
 pub fn menu_bar_scrolled(point: POINT, delta: i16) -> bool {
-    with_app_value("desplazar uso de IA", |app| match &mut app.menubar {
-        Some(bar) => bar.scroll_usage_at(point, delta),
+    with_app_value("desplazar panel del notch", |app| match &mut app.menubar {
+        Some(bar) => bar.scroll_at(&app.gfx, point, delta),
         None => Ok(false),
     })
 }
@@ -486,6 +487,20 @@ pub fn menu_bar_notch_hover_tick() {
 pub fn menu_bar_finish_notch_collapse(completed_epoch: Option<usize>) {
     with_app("contraer notch", |app| match &mut app.menubar {
         Some(bar) => bar.finish_notch_collapse(&app.gfx, completed_epoch),
+        None => Ok(()),
+    });
+}
+
+pub fn menu_bar_clipboard_changed() {
+    with_app("portapapeles", |app| match &mut app.menubar {
+        Some(bar) => bar.clipboard_changed(&app.gfx),
+        None => Ok(()),
+    });
+}
+
+pub fn menu_bar_clipboard_feedback_tick() {
+    with_app("confirmación de portapapeles", |app| match &mut app.menubar {
+        Some(bar) => bar.clipboard_feedback_tick(&app.gfx),
         None => Ok(()),
     });
 }
