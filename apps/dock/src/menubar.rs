@@ -67,7 +67,7 @@ use windows::{
             CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HHOOK,
             HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MSLLHOOKSTRUCT,
             PBT_POWERSETTINGCHANGE, PostMessageW, RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-            SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowPos, SetWindowsHookExW,
+            SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowPos, SetWindowsHookExW,
             UnhookWindowsHookEx, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
             WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
             WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
@@ -103,6 +103,7 @@ const HIT_SLOP: f32 = 7.0;
 const MEDIA_CHANGED: u32 = WM_APP + 28;
 const TRAY_CHANGED: u32 = WM_APP + 52;
 const TRAY_REGISTRY_CHANGED: u32 = WM_APP + 53;
+const CHECK_POINTER: u32 = WM_APP + 55;
 const VOLUME_CAPTURE_LOST: u32 = WM_APP + 31;
 const AUDIO_CHANGED: u32 = WM_APP + 32;
 const AUDIO_TICK: u32 = WM_APP + 33;
@@ -163,6 +164,7 @@ const SPI_SETWORKAREA: usize = 0x002F;
 /// A `TICK` is already posted.
 static TICK_PENDING: AtomicBool = AtomicBool::new(false);
 static AUDIO_TICK_PENDING: AtomicBool = AtomicBool::new(false);
+static CHECK_POINTER_PENDING: AtomicBool = AtomicBool::new(false);
 /// Where a bar's window takes the pointer and where its popup's hook sees a
 /// click as inside, in screen pixels. Each bar (one per display) has its own.
 #[derive(Clone, Copy, Default)]
@@ -708,6 +710,7 @@ pub struct MenuBar {
     clipboard: Option<clipboard::ClipboardHistory>,
     shelf: Option<shelf::FileShelf>,
     drop_target_registered: bool,
+    shown_on_screen: bool,
     visual_height: i32,
     triggers_span: Span,
     panel_span: Span,
@@ -792,7 +795,14 @@ unsafe extern "system" fn mirror_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             let (x, y) = at();
             MirrorEvent::PointerMoved(x, y)
         }
-        WM_MOUSELEAVE => MirrorEvent::CheckPointer,
+        WM_MOUSELEAVE => {
+            // Defer out of synchronous SetWindowPos callbacks to avoid reentering App.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), CHECK_POINTER, WPARAM(0), LPARAM(0));
+            }
+            return LRESULT(0);
+        }
+        CHECK_POINTER => MirrorEvent::CheckPointer,
         WM_MOUSEWHEEL => {
             let point = POINT {
                 x: (l.0 & 0xFFFF) as i16 as i32,
@@ -882,7 +892,18 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             let y = (l.0 >> 16) as i16;
             app::menu_bar_pointer_moved(f32::from(x), f32::from(y));
         }
-        WM_MOUSELEAVE => app::menu_bar_check_pointer(),
+        WM_MOUSELEAVE => {
+            // Defer out of synchronous SetWindowPos callbacks to avoid reentering App.
+            if !CHECK_POINTER_PENDING.swap(true, Ordering::Relaxed) {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), CHECK_POINTER, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        CHECK_POINTER => {
+            CHECK_POINTER_PENDING.store(false, Ordering::Relaxed);
+            app::menu_bar_check_pointer();
+        }
         WM_MOUSEWHEEL => {
             let delta = (w.0 >> 16) as u16 as i16;
             let point = POINT {
@@ -1566,6 +1587,7 @@ impl MenuBar {
             clipboard: primary.then(|| clipboard::ClipboardHistory::listen(hwnd)),
             shelf: primary.then(shelf::FileShelf::default),
             drop_target_registered: shelf::register_drop_target(hwnd),
+            shown_on_screen: false,
             visual_height: 0,
             triggers_span: Span::default(),
             panel_span: Span::default(),
@@ -1596,7 +1618,7 @@ impl MenuBar {
                     )
                 })
                 .flatten(),
-            settings_watch: primary
+            settings_watch: (primary && !widgets.notch_only)
                 .then(|| status::watch_taskbar_settings(hwnd.0 as isize, REGISTRY_CHANGED))
                 .flatten(),
             search_watch: (primary && !widgets.notch_only)
@@ -1645,13 +1667,13 @@ impl MenuBar {
     }
 
     pub fn set_visible(&mut self, visible: bool) -> Result<()> {
+        let mut needs_rebuild = false;
         if !visible {
             self.notch_cleanup();
-            self.panel = None;
-            self.panel_span = Span::default();
-            if let Some(look) = &mut self.look {
-                look.panel = None;
+            if self.panel.take().is_some() {
+                needs_rebuild = true;
             }
+            self.panel_span = Span::default();
             let bar_height = (self.bounds.bottom - self.bounds.top).max(0);
             if bar_height > 0 {
                 self.visual_height = bar_height;
@@ -1664,6 +1686,16 @@ impl MenuBar {
             self.keyboard = None;
             self.cancel_progress();
             self.release_volume(None)?;
+        } else if self.look.as_ref().is_some_and(|look| look.panel.is_some()) && self.panel.is_none()
+        {
+            needs_rebuild = true;
+        }
+        if needs_rebuild && !TICK_PENDING.swap(true, Ordering::Relaxed) {
+            // SAFETY: Posting to our own live window so the visual tree and HWND
+            // bounds shrink cleanly back to the collapsed pill on the next message turn.
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), TICK, WPARAM(0), LPARAM(0));
+            }
         }
         if self.visible == visible {
             return Ok(());
@@ -1723,6 +1755,7 @@ impl MenuBar {
             self.appbar = None;
             self.tray = None;
             self.tray_registry = None;
+            self.settings_watch = None;
             self.search_watch = None;
         } else {
             if self.appbar.is_none() {
@@ -1739,6 +1772,10 @@ impl MenuBar {
                         self.hwnd.0 as isize,
                         TRAY_REGISTRY_CHANGED,
                     );
+                }
+                if self.settings_watch.is_none() {
+                    self.settings_watch =
+                        status::watch_taskbar_settings(self.hwnd.0 as isize, REGISTRY_CHANGED);
                 }
                 if self.search_watch.is_none() {
                     self.search_watch =
@@ -2377,21 +2414,26 @@ impl MenuBar {
         // a strip along the top edge took the clicks meant for the close
         // button of maximized windows and for browser tabs. The edge watcher
         // watches the pointer instead.
-        let show = if on_screen {
-            SWP_SHOWWINDOW
+        let (insert_after, flags) = if on_screen {
+            if self.shown_on_screen {
+                (None, SWP_NOACTIVATE | SWP_NOZORDER)
+            } else {
+                (Some(HWND_TOPMOST), SWP_NOACTIVATE | SWP_SHOWWINDOW)
+            }
         } else {
-            SWP_HIDEWINDOW
+            (None, SWP_NOACTIVATE | SWP_NOZORDER | SWP_HIDEWINDOW)
         };
+        self.shown_on_screen = on_screen;
         // SAFETY: Our own live window.
         unsafe {
             SetWindowPos(
                 self.hwnd,
-                Some(HWND_TOPMOST),
+                insert_after,
                 bounds.left,
                 bounds.top,
                 bounds.right - bounds.left,
                 self.visual_height,
-                SWP_NOACTIVATE | show,
+                flags,
             )?;
             if on_screen && (self.auto_hide || self.panel.is_some()) {
                 // TrackMouseEvent may report a leave immediately after showing
@@ -3455,7 +3497,7 @@ impl MenuBar {
         self.usage_viewport = None;
         self.triggers_span = Span::default();
         self.panel_span = Span::default();
-        self.draw_island(
+        let (win_left, win_right) = self.draw_island(
             gfx,
             look,
             &layers,
@@ -3466,6 +3508,7 @@ impl MenuBar {
             right,
             animate_open,
         )?;
+        let win_width = (win_right - win_left).max(0) as f32;
         // The free stretches either side of the island, or the whole middle
         // without one: the widest, kept clear of the items, is the mascot's.
         let clear = px(16.0);
@@ -3540,8 +3583,12 @@ impl MenuBar {
         {
             self.cancel_progress();
         }
+        root.SetSize(Vector2 {
+            X: win_width,
+            Y: visual_height,
+        })?;
         self.surface.SetSize(Vector2 {
-            X: width,
+            X: win_width,
             Y: visual_height,
         })?;
         let contents = self.surface.Children()?;
@@ -3553,15 +3600,17 @@ impl MenuBar {
             height
         } as i32;
         self.bounds = RECT {
+            left: win_left,
+            top: screen.top,
+            right: win_right,
             bottom: screen.top + height as i32,
-            ..screen
         };
         let clickable_height = if self.panel_span.width() > 0.0 {
             panel_bottom
         } else {
             height
         };
-        let span = |left: f32, right: f32| (screen.left + left as i32, screen.left + right as i32);
+        let span = |left: f32, right: f32| (win_left + left as i32, win_left + right as i32);
         set_hit_zones(
             self.hwnd.0 as isize,
             Some(HitZones {
@@ -3592,7 +3641,7 @@ impl MenuBar {
         left_end: f32,
         right_start: f32,
         animate_open: bool,
-    ) -> Result<()> {
+    ) -> Result<(i32, i32)> {
         let px = |logical: f32| (logical * look.scale).round();
         let style = if look.widgets.notch_only {
             IslandStyle::Notch
@@ -3702,17 +3751,88 @@ impl MenuBar {
             .collect()
         };
         let (Some((_, first)), Some((_, last))) = (segments.first(), segments.last()) else {
-            return Ok(());
+            return Ok((look.screen.left, look.screen.right));
         };
         let inner_span = Span {
             left: first.left,
             right: last.right,
         };
-        self.triggers_span = if style == IslandStyle::Notch {
+        let screen_triggers = if style == IslandStyle::Notch {
             notch::padded_notch_span(inner_span, notch_bounds, look.scale)
         } else {
             inner_span
         };
+
+        // Precompute any expanded panel + volume capsule spans in screen-relative
+        // coordinates so `notch_only` can size the HWND tightly around the active
+        // silhouette without dead click zones on either side.
+        let mut expanded_layout: Option<(Island, Span, Option<Span>)> = None;
+        for &(kind, span) in &segments {
+            let open_here = match (look.panel, kind) {
+                (Some(Island::Notch(_)), Island::Notch(_)) => true,
+                (Some(open), current) => open == current,
+                (None, _) => false,
+            };
+            if !open_here {
+                continue;
+            }
+            let desired = px(match kind {
+                Island::Music => 360.0,
+                Island::Usage | Island::Volume => ISLAND_EXPANDED_WIDTH,
+                Island::Notch(_) => notch::PANEL_WIDTH,
+            });
+            let anchor = match kind {
+                Island::Notch(_) => screen_triggers,
+                _ => span,
+            };
+            let mut panel = match style {
+                IslandStyle::Notch => panel_span(anchor, width, desired),
+                IslandStyle::Bubble => bubble_panel_span(screen_triggers, width, desired),
+            };
+            let show_volume_capsule = look.status.volume.is_some()
+                && (kind == Island::Music
+                    || (kind == Island::Notch(notch::NotchTab::Media) && look.track.is_some()));
+            let volume = if show_volume_capsule {
+                let (music, vol) = volume_popover_layout(panel, width, look.scale);
+                panel = music;
+                Some(vol)
+            } else {
+                None
+            };
+            expanded_layout = Some((kind, panel, volume));
+            break;
+        }
+
+        let (win_left, win_right, offset_x, win_width) = if look.widgets.notch_only {
+            let (union_left, union_right, margin) =
+                if let Some((_, panel, volume)) = expanded_layout {
+                    let mut left = screen_triggers.left.min(panel.left);
+                    let mut right = screen_triggers.right.max(panel.right);
+                    if let Some(vol) = volume {
+                        left = left.min(vol.left);
+                        right = right.max(vol.right);
+                    }
+                    (left, right, px(PANEL_SHADOW_MARGIN))
+                } else {
+                    (screen_triggers.left, screen_triggers.right, px(12.0))
+                };
+            let left_rel = (union_left - margin).max(0.0).floor();
+            let right_rel = (union_right + margin).min(width).ceil().max(left_rel + 1.0);
+            let left = look.screen.left + left_rel as i32;
+            let right = look.screen.left + right_rel as i32;
+            (left, right, left_rel, (right - left) as f32)
+        } else {
+            (look.screen.left, look.screen.right, 0.0, width)
+        };
+        let shift = |s: Span| Span {
+            left: s.left - offset_x,
+            right: s.right - offset_x,
+        };
+        let segments: Vec<(Island, Span)> = segments
+            .into_iter()
+            .map(|(kind, span)| (kind, shift(span)))
+            .collect();
+        self.triggers_span = shift(screen_triggers);
         let geometry = IslandGeometry::new(self.triggers_span, 0.0, look);
         let (compact, compact_height, divider_inset) = match style {
             IslandStyle::Notch => (
@@ -3791,7 +3911,7 @@ impl MenuBar {
                     };
                     self.usage_anchors = anchors
                         .into_iter()
-                        .map(|(provider, x)| (provider, look.screen.left + (span.left + x) as i32))
+                        .map(|(provider, x)| (provider, win_left + (span.left + x) as i32))
                         .collect();
                 }
                 Island::Notch(_) => {
@@ -3830,37 +3950,14 @@ impl MenuBar {
                 bounds: (left, 0.0, right, bar_height),
                 action: IslandAction::Toggle(kind),
             });
-            let open_here = match (look.panel, kind) {
-                (Some(Island::Notch(_)), Island::Notch(_)) => true,
-                (Some(open), current) => open == current,
-                (None, _) => false,
+            let Some((open_kind, screen_panel, screen_volume)) = expanded_layout else {
+                continue;
             };
-            if !open_here {
+            if open_kind != kind {
                 continue;
             }
-            let desired = px(match kind {
-                Island::Music => 360.0,
-                Island::Usage | Island::Volume => ISLAND_EXPANDED_WIDTH,
-                Island::Notch(_) => notch::PANEL_WIDTH,
-            });
-            let anchor = match kind {
-                Island::Notch(_) => self.triggers_span,
-                _ => span,
-            };
-            self.panel_span = match style {
-                IslandStyle::Notch => panel_span(anchor, width, desired),
-                IslandStyle::Bubble => bubble_panel_span(self.triggers_span, width, desired),
-            };
-            let show_volume_capsule = look.status.volume.is_some()
-                && (kind == Island::Music
-                    || (kind == Island::Notch(notch::NotchTab::Media) && look.track.is_some()));
-            let volume_span = if show_volume_capsule {
-                let (music, volume) = volume_popover_layout(self.panel_span, width, look.scale);
-                self.panel_span = music;
-                Some(volume)
-            } else {
-                None
-            };
+            self.panel_span = shift(screen_panel);
+            let volume_span = screen_volume.map(shift);
             let geometry = IslandGeometry::new(self.panel_span, bar_height + px(PANEL_GAP), look);
             let height = px(look.panel_height());
             let theme = look.popup_theme();
@@ -3868,7 +3965,7 @@ impl MenuBar {
             let popup_layers = self.attach_popup_host(
                 gfx,
                 layers,
-                Vector2::new(width, visual_height),
+                Vector2::new(win_width, visual_height),
                 Vector2::new(center_x, bar_height),
                 look.scale,
                 animate_open,
@@ -3923,7 +4020,7 @@ impl MenuBar {
                 Island::Volume => {}
             }
         }
-        Ok(())
+        Ok((win_left, win_right))
     }
 
     fn draw_usage_panel(

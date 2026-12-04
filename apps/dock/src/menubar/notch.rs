@@ -1994,18 +1994,34 @@ mod tests {
         // Zero full-width bar resources, zero reserved strip, always-visible idle clock pill.
         assert!(bar.appbar.is_none());
         assert!(bar.tray.is_none());
+        assert!(bar.settings_watch.is_none());
         assert!(bar.reserved_strip().is_none());
         assert!(bar.zones.is_empty());
         assert!(bar.triggers_span.width() > 0.0);
-        let look = bar.look.as_ref().context("initial look")?;
+        let look = bar.look.as_ref().context("initial look")?.clone();
         assert!(!look.clock_time.is_empty());
         assert!(!look.clock_date.is_empty());
 
-        // Expanding to the System tab renders clock/date and all quick controls.
+        // Collapsed HWND is tightly sized around the pill (no full-width dead zone).
+        let screen_w = look.screen.right - look.screen.left;
+        let collapsed_w = bar.bounds.right - bar.bounds.left;
+        let collapsed_notch_screen_left = bar.bounds.left + bar.triggers_span.left as i32;
+        assert!(collapsed_w > 0 && collapsed_w < screen_w / 2);
+        assert!(bar.triggers_span.left >= 0.0 && bar.triggers_span.right <= collapsed_w as f32);
+
+        // Expanding grows the HWND to the panel width while keeping the compact pill
+        // pinned to the exact same screen coordinate and all hits in HWND-local space.
         let mut system_look = look.clone();
         system_look.panel = Some(Island::Notch(NotchTab::System));
         bar.panel = system_look.panel;
         bar.apply_look(&gfx, system_look)?;
+        let expanded_w = bar.bounds.right - bar.bounds.left;
+        let expanded_notch_screen_left = bar.bounds.left + bar.triggers_span.left as i32;
+        assert!(expanded_w > collapsed_w && expanded_w < screen_w);
+        assert!((expanded_notch_screen_left - collapsed_notch_screen_left).abs() <= 1);
+        for hit in &bar.island_hits {
+            assert!(hit.bounds.0 >= 0.0 && hit.bounds.2 <= expanded_w as f32);
+        }
         for control in [
             SystemControl::Clock,
             SystemControl::Network,
@@ -2023,11 +2039,15 @@ mod tests {
             );
         }
 
-        // Switching back to classic full-width bar restores bar zones cleanly.
-        bar.set_widgets(&gfx, super::super::MenuBarWidgets::default())?;
-        assert!(!bar.zones.is_empty());
+        // Collapsing shrinks the HWND back to the exact compact pill width.
         bar.dismiss_island(&gfx)?;
+        assert_eq!(bar.bounds.right - bar.bounds.left, collapsed_w);
         assert!(bar.notch.timers_idle());
+
+        // Switching back to classic full-width bar restores full screen width & zones cleanly.
+        bar.set_widgets(&gfx, super::super::MenuBarWidgets::default())?;
+        assert_eq!(bar.bounds.right - bar.bounds.left, screen_w);
+        assert!(!bar.zones.is_empty());
         Ok(())
     }
 }
