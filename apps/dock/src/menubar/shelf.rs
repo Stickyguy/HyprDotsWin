@@ -44,7 +44,21 @@ use crate::app;
 
 pub(super) const MAX_ITEMS: usize = 15;
 pub(super) const VISIBLE_ROWS: usize = 5;
-pub(super) const CONTENT_HEIGHT: f32 = 228.0;
+const HEADER_TOP: f32 = 8.0;
+const CLEAR_HEIGHT: f32 = 22.0;
+const HEADER_GAP: f32 = 8.0;
+const ROW_HEIGHT: f32 = 32.0;
+const ROW_GAP: f32 = 6.0;
+const FOOTER_HEIGHT: f32 = 18.0;
+const BOTTOM_PAD: f32 = 14.0;
+/// Exact sum of header, 5 rows + gaps, footer and bottom radius clearance.
+pub(super) const CONTENT_HEIGHT: f32 = HEADER_TOP
+    + CLEAR_HEIGHT
+    + HEADER_GAP
+    + VISIBLE_ROWS as f32 * ROW_HEIGHT
+    + (VISIBLE_ROWS - 1) as f32 * ROW_GAP
+    + FOOTER_HEIGHT
+    + BOTTOM_PAD;
 pub(super) const DRAG_THRESHOLD_PX: f32 = 4.0;
 
 /// Prevents the notch from accepting its own drag-out operation as a drop-in.
@@ -211,7 +225,10 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
         }
         let files = data.ok().map(crate::drop::dropped_files).unwrap_or_default();
         let has_files = !files.is_empty();
-        *self.files.borrow_mut() = files;
+        // Avoid panicking under `panic = "abort"` if OLE ever re-enters a callback.
+        if let Ok(mut slot) = self.files.try_borrow_mut() {
+            *slot = files;
+        }
         let chosen = if has_files {
             app::menu_bar_shelf_drag_enter(self.hwnd, point.x, point.y)
         } else {
@@ -227,7 +244,11 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        if DRAG_OUT_ACTIVE.load(Ordering::Acquire) || self.files.borrow().is_empty() {
+        let empty = self
+            .files
+            .try_borrow()
+            .map_or(true, |files| files.is_empty());
+        if DRAG_OUT_ACTIVE.load(Ordering::Acquire) || empty {
             write_effect(effect, DROPEFFECT_NONE);
             return Ok(());
         }
@@ -239,7 +260,9 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
-        self.files.borrow_mut().clear();
+        if let Ok(mut files) = self.files.try_borrow_mut() {
+            files.clear();
+        }
         app::menu_bar_shelf_drag_leave(self.hwnd);
         Ok(())
     }
@@ -252,11 +275,17 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         if DRAG_OUT_ACTIVE.load(Ordering::Acquire) {
-            self.files.borrow_mut().clear();
+            if let Ok(mut files) = self.files.try_borrow_mut() {
+                files.clear();
+            }
             write_effect(effect, DROPEFFECT_NONE);
             return Ok(());
         }
-        let mut files = std::mem::take(&mut *self.files.borrow_mut());
+        let mut files = self
+            .files
+            .try_borrow_mut()
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or_default();
         if files.is_empty() {
             files = data.ok().map(crate::drop::dropped_files).unwrap_or_default();
         }
@@ -598,7 +627,7 @@ pub(super) fn draw_tab(
     }
 
     let row_w = (bounds.width - pad * 2.0).max(0.0);
-    let header_y = bounds.top + px(6.0);
+    let header_y = bounds.top + px(HEADER_TOP);
     let status = if drag_hovering {
         format!("{total}/{MAX_ITEMS} · drop to add")
     } else {
@@ -609,7 +638,7 @@ pub(super) fn draw_tab(
         layers,
         &status,
         pad + px(4.0),
-        header_y + px(3.0),
+        header_y + px(4.0),
         bounds.scale,
         10.0,
         false,
@@ -618,7 +647,7 @@ pub(super) fn draw_tab(
     )?;
 
     let clear_w = px(48.0);
-    let clear_h = px(20.0);
+    let clear_h = px(CLEAR_HEIGHT);
     let clear_x = pad + row_w - clear_w;
     add_rounded_box(
         c,
@@ -653,10 +682,10 @@ pub(super) fn draw_tab(
     let max_scroll = total.saturating_sub(VISIBLE_ROWS);
     let start = scroll.min(max_scroll);
     let end = (start + VISIBLE_ROWS).min(total);
-    let row_h = px(32.0);
-    let row_gap = px(5.0);
+    let row_h = px(ROW_HEIGHT);
+    let row_gap = px(ROW_GAP);
     let remove_size = px(22.0);
-    let mut y = header_y + clear_h + px(6.0);
+    let mut y = header_y + clear_h + px(HEADER_GAP);
 
     for index in start..end {
         let Some(item) = items.get(index) else {
@@ -748,7 +777,7 @@ pub(super) fn draw_tab(
             layers,
             &footer,
             pad + row_w - px(4.0),
-            bounds.top + bounds.height - px(16.0),
+            bounds.top + bounds.height - px(BOTTOM_PAD + 14.0),
             bounds.scale,
             9.5,
             false,

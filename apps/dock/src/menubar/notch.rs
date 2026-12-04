@@ -29,9 +29,8 @@ use windows::{
 use windows_numerics::{Vector2, Vector3};
 
 use super::{
-    ExitAnimation, Gfx, Island, IslandAction, IslandGeometry, IslandHit, MediaControl, MenuBar,
-    Span, Track, add_panel_text, add_rounded_box, add_visual, clipboard, hit_zones, rgba,
-    set_hit_zones, shelf, track_title,
+    ExitAnimation, Gfx, Island, IslandAction, IslandGeometry, IslandHit, MenuBar, Span, Track,
+    add_panel_text, add_rounded_box, add_visual, clipboard, hit_zones, rgba, set_hit_zones, shelf,
 };
 use crate::gfx::Ink;
 
@@ -40,16 +39,19 @@ pub(super) const COLLAPSE_TIMER: usize = 9;
 pub(super) const COLLAPSE_DONE: u32 = WM_APP + 54;
 
 pub(super) const HOVER_OPEN_DELAY_MS: u32 = 120;
+const HOVER_SWITCH_DELAY_MS: u32 = 80;
 const HOVER_CLICK_GUARD_MS: u64 = 400;
 const EXPAND_MS: u32 = 180;
 const COLLAPSE_MS: u32 = 140;
 // Recovery only; normal completion comes from the compositor batch.
 const COLLAPSE_FALLBACK_MS: u32 = COLLAPSE_MS + 200;
 
-pub(super) const PANEL_WIDTH: f32 = 420.0;
-const HEADER_HEIGHT: f32 = 44.0;
-const COMPACT_ANCHOR_WIDTH: f32 = 132.0;
-const COMPACT_HUB_WIDTH: f32 = 34.0;
+pub(super) const PANEL_WIDTH: f32 = 428.0;
+pub(super) const HEADER_HEIGHT: f32 = 44.0;
+const COMPACT_ANCHOR_WIDTH: f32 = 140.0;
+/// Extra outer wing padding so compact notch contents stay well inside `island_mask`'s curved shoulders.
+pub(super) const SHOULDER_PAD: f32 = 10.0;
+const PLAYER_HEIGHT: f32 = 180.0;
 
 /// Active section inside the expanded native notch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,8 +105,6 @@ impl ViewBounds {
 pub(super) struct ViewContext<'a> {
     pub bounds: ViewBounds,
     pub geometry: IslandGeometry,
-    pub track: Option<&'a Track>,
-    pub cover: Option<&'a CompositionSurfaceBrush>,
     pub clipboard: Option<&'a clipboard::ClipboardHistory>,
     pub clipboard_scroll: usize,
     pub copied_index: Option<usize>,
@@ -126,15 +126,16 @@ pub(super) trait NotchView {
     ) -> Result<()>;
 }
 
-struct MediaView;
+/// Renders the empty Media state; live playback reuses Muelle's full native `draw_player`.
+struct MediaEmptyView;
 
-impl NotchView for MediaView {
+impl NotchView for MediaEmptyView {
     fn tab(&self) -> NotchTab {
         NotchTab::Media
     }
 
     fn content_height(&self) -> f32 {
-        144.0
+        128.0
     }
 
     fn render(
@@ -144,13 +145,12 @@ impl NotchView for MediaView {
         ctx: &mut ViewContext<'_>,
     ) -> Result<()> {
         let bounds = ctx.bounds;
-        let c = &gfx.compositor;
         let pad = bounds.px(14.0);
         let card_w = (bounds.width - pad * 2.0).max(0.0);
-        let card_h = (bounds.height - bounds.px(20.0)).max(0.0);
+        let card_h = (bounds.height - bounds.px(22.0)).max(0.0);
         let card_y = bounds.top + bounds.px(8.0);
         add_rounded_box(
-            c,
+            &gfx.compositor,
             layers,
             pad,
             card_y,
@@ -160,181 +160,17 @@ impl NotchView for MediaView {
             bounds.control_fill,
             Some(bounds.border),
         )?;
-
-        let Some(track) = ctx.track else {
-            return render_empty_card(
-                gfx,
-                layers,
-                bounds,
-                pad,
-                card_y,
-                card_h,
-                NotchTab::Media.glyph(),
-                "Nothing playing",
-                "Play audio or video to control it from the notch",
-            );
-        };
-
-        let art_size = bounds.px(56.0);
-        let art_x = pad + bounds.px(14.0);
-        let art_y = card_y + bounds.px(14.0);
-        if let Some(cover) = ctx.cover {
-            let clip_host = c.CreateContainerVisual()?;
-            clip_host.SetSize(Vector2::new(art_size, art_size))?;
-            clip_host.SetOffset(Vector3::new(art_x.round(), art_y.round(), 0.0))?;
-            let outline = c.CreateRoundedRectangleGeometry()?;
-            outline.SetSize(Vector2::new(art_size, art_size))?;
-            let radius = bounds.px(10.0);
-            outline.SetCornerRadius(Vector2::new(radius, radius))?;
-            clip_host.SetClip(&c.CreateGeometricClipWithGeometry(&outline)?)?;
-            add_visual(
-                c,
-                &clip_host.Children()?,
-                &cover.cast()?,
-                0.0,
-                0.0,
-                art_size,
-                art_size,
-            )?;
-            layers.InsertAtTop(&clip_host)?;
-        } else {
-            let badge_fill = if bounds.light {
-                rgba(0, 0, 0, 14)
-            } else {
-                rgba(255, 255, 255, 18)
-            };
-            add_rounded_box(
-                c,
-                layers,
-                art_x,
-                art_y,
-                art_size,
-                art_size,
-                bounds.px(10.0),
-                badge_fill,
-                Some(bounds.border),
-            )?;
-            let note = gfx.glyph_brush(&[(NotchTab::Media.glyph(), 0.85)], bounds.scale, bounds.ink)?;
-            add_visual(
-                c,
-                layers,
-                &note.brush.cast()?,
-                art_x + (art_size - note.width) / 2.0,
-                art_y + (art_size - note.height) / 2.0,
-                note.width,
-                note.height,
-            )?;
-        }
-
-        let text_x = art_x + art_size + bounds.px(14.0);
-        let avail_w = (pad + card_w - text_x - bounds.px(14.0)).max(bounds.px(60.0));
-        let title = gfx.text_brush_fitted(
-            track_title(track),
-            bounds.scale,
-            13.5,
-            true,
-            bounds.ink,
-            avail_w,
-        )?;
-        let subtitle_text = if !track.artist.trim().is_empty() {
-            track.artist.as_str()
-        } else {
-            track
-                .players
-                .iter()
-                .find(|player| player.id == track.player)
-                .map(|player| player.name.as_str())
-                .filter(|name| !name.is_empty())
-                .unwrap_or("Now Playing")
-        };
-        let title_y = art_y + bounds.px(8.0);
-        add_visual(
-            c,
+        render_empty_card(
+            gfx,
             layers,
-            &title.brush.cast()?,
-            text_x,
-            title_y,
-            title.width,
-            title.height,
-        )?
-        .SetOpacity(0.95)?;
-        let artist = gfx.text_brush_fitted(
-            subtitle_text,
-            bounds.scale,
-            11.0,
-            false,
-            bounds.ink,
-            avail_w,
-        )?;
-        add_visual(
-            c,
-            layers,
-            &artist.brush.cast()?,
-            text_x,
-            title_y + bounds.px(21.0),
-            artist.width,
-            artist.height,
-        )?
-        .SetOpacity(0.68)?;
-
-        let center_x = pad + card_w / 2.0;
-        let btn_size = bounds.px(34.0);
-        let btn_y = card_y + card_h - btn_size - bounds.px(12.0);
-        for (control, glyph, enabled, offset) in [
-            (MediaControl::Previous, '\u{E892}', track.previous, -48.0),
-            (
-                MediaControl::PlayPause,
-                if track.playing {
-                    '\u{E769}'
-                } else {
-                    '\u{E768}'
-                },
-                track.toggle,
-                0.0,
-            ),
-            (MediaControl::Next, '\u{E893}', track.next, 48.0),
-        ] {
-            let x = center_x + bounds.px(offset) - btn_size / 2.0;
-            if matches!(control, MediaControl::PlayPause) {
-                let pill_fill = if bounds.light {
-                    rgba(0, 0, 0, 18)
-                } else {
-                    rgba(255, 255, 255, 28)
-                };
-                add_rounded_box(
-                    c,
-                    layers,
-                    x,
-                    btn_y,
-                    btn_size,
-                    btn_size,
-                    btn_size / 2.0,
-                    pill_fill,
-                    Some(bounds.border),
-                )?;
-            }
-            let symbol = gfx.glyph_brush(&[(glyph, 1.0)], bounds.scale, bounds.ink)?;
-            add_visual(
-                c,
-                layers,
-                &symbol.brush.cast()?,
-                x + (btn_size - symbol.width) / 2.0,
-                btn_y + (btn_size - symbol.height) / 2.0,
-                symbol.width,
-                symbol.height,
-            )?
-            .SetOpacity(if enabled { 1.0 } else { 0.30 })?;
-            if enabled {
-                ctx.hits.push(ctx.geometry.hit(
-                    x,
-                    btn_y,
-                    btn_size,
-                    btn_size,
-                    IslandAction::Media(control),
-                ));
-            }
-        }
-        Ok(())
+            bounds,
+            pad,
+            card_y,
+            card_h,
+            NotchTab::Media.glyph(),
+            "Nothing playing",
+            "Play audio or video to control it from the notch",
+        )
     }
 }
 
@@ -473,7 +309,7 @@ fn render_empty_card(
     Ok(())
 }
 
-static MEDIA_VIEW: MediaView = MediaView;
+static MEDIA_VIEW: MediaEmptyView = MediaEmptyView;
 static CLIPBOARD_VIEW: ClipboardView = ClipboardView;
 static FILE_SHELF_VIEW: FileShelfView = FileShelfView;
 
@@ -485,14 +321,18 @@ pub(super) fn view_for(tab: NotchTab) -> &'static dyn NotchView {
     }
 }
 
-pub(super) fn panel_height(tab: NotchTab) -> f32 {
-    HEADER_HEIGHT + view_for(tab).content_height()
+pub(super) fn panel_height(tab: NotchTab, has_track: bool) -> f32 {
+    if tab == NotchTab::Media && has_track {
+        HEADER_HEIGHT + PLAYER_HEIGHT
+    } else {
+        HEADER_HEIGHT + view_for(tab).content_height()
+    }
 }
 
 /// Compact centered notch anchor when neither music nor AI usage is active.
 pub(super) fn compact_anchor_span(bounds: Span, center: f32, scale: f32) -> Option<Span> {
     let px = |v: f32| (v * scale).round();
-    let min_width = px(42.0);
+    let min_width = px(48.0);
     let width = bounds.width().min(px(COMPACT_ANCHOR_WIDTH));
     if width < min_width {
         return None;
@@ -506,14 +346,14 @@ pub(super) fn compact_anchor_span(bounds: Span, center: f32, scale: f32) -> Opti
     })
 }
 
-/// Optional compact hub button appended to the right of active music/usage triggers.
-pub(super) fn append_hub_span(bounds: Span, existing: Span, scale: f32) -> Option<Span> {
-    let px = |v: f32| (v * scale).round();
-    let gap = px(6.0);
-    let width = px(COMPACT_HUB_WIDTH);
-    let left = existing.right + gap;
-    let right = left + width;
-    (right <= bounds.right).then_some(Span { left, right })
+/// Expands the outer notch silhouette symmetrically by `SHOULDER_PAD` (clamped to
+/// `bounds`) so icons and text never touch the curved corners of `island_mask`.
+pub(super) fn padded_notch_span(inner: Span, bounds: Span, scale: f32) -> Span {
+    let pad = (SHOULDER_PAD * scale).round();
+    Span {
+        left: (inner.left - pad).max(bounds.left),
+        right: (inner.right + pad).min(bounds.right),
+    }
 }
 
 /// Compact notch contents when hosting only the idle hub anchor.
@@ -525,11 +365,13 @@ pub(super) fn draw_compact_anchor(
 ) -> Result<()> {
     let c = &gfx.compositor;
     let icons = [
-        (NotchTab::Media.glyph(), 0.72),
-        (NotchTab::Clipboard.glyph(), 0.72),
-        (NotchTab::FileShelf.glyph(), 0.72),
+        (NotchTab::Media.glyph(), 0.76),
+        (NotchTab::Clipboard.glyph(), 0.76),
+        (NotchTab::FileShelf.glyph(), 0.76),
     ];
-    let step = geometry.px(24.0);
+    let safe_margin = geometry.px(16.0);
+    let usable = (geometry.width - 2.0 * safe_margin).max(0.0);
+    let step = geometry.px(26.0).min(usable / 2.5);
     let total = step * (icons.len() as f32 - 1.0);
     let start_x = geometry.width / 2.0 - total / 2.0;
     for (index, icon) in icons.into_iter().enumerate() {
@@ -548,47 +390,14 @@ pub(super) fn draw_compact_anchor(
     Ok(())
 }
 
-/// Compact single-icon hub trigger rendered next to active music/usage segments.
-pub(super) fn draw_compact_hub_button(
+/// Renders the segmented tab bar (`Media | Clipboard | File Shelf`) inside the expanded notch.
+fn draw_tab_header(
     gfx: &Gfx,
     layers: &VisualCollection,
     geometry: IslandGeometry,
-    compact_height: f32,
-) -> Result<()> {
-    let glyph = gfx.glyph_brush(&[('\u{F0E2}', 0.78)], geometry.scale, geometry.ink())?;
-    add_visual(
-        &gfx.compositor,
-        layers,
-        &glyph.brush.cast()?,
-        (geometry.width - glyph.width) / 2.0,
-        (compact_height - glyph.height) / 2.0,
-        glyph.width,
-        glyph.height,
-    )?;
-    Ok(())
-}
-
-/// Renders the segmented tab bar and the active `NotchView` inside the expanded popup.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Notch panel coordinates tab bar, media snapshot, clipboard/shelf state and hits"
-)]
-pub(super) fn draw_panel(
-    gfx: &Gfx,
-    layers: &VisualCollection,
-    geometry: IslandGeometry,
-    height: f32,
     active: NotchTab,
-    track: Option<&Track>,
-    cover: Option<&CompositionSurfaceBrush>,
-    clipboard: Option<&clipboard::ClipboardHistory>,
-    clipboard_scroll: usize,
-    copied_index: Option<usize>,
-    shelf: Option<&shelf::FileShelf>,
-    shelf_scroll: usize,
-    shelf_drag_hovering: bool,
     hits: &mut Vec<IslandHit>,
-) -> Result<()> {
+) -> Result<f32> {
     let c = &gfx.compositor;
     let px = |v: f32| geometry.px(v);
     let header_h = px(HEADER_HEIGHT);
@@ -626,14 +435,17 @@ pub(super) fn draw_panel(
             geometry.scale,
             geometry.ink(),
         )?;
-        let label = gfx.text_brush_sized(
+        let icon_gap = px(5.0);
+        let max_label_w = (tab_w - icon.width - icon_gap - px(12.0)).max(px(20.0));
+        let label = gfx.text_brush_fitted(
             tab.label(),
             geometry.scale,
             11.5,
             selected,
             geometry.ink(),
+            max_label_w,
         )?;
-        let content_w = icon.width + px(6.0) + label.width;
+        let content_w = icon.width + icon_gap + label.width;
         let start_x = x + ((tab_w - content_w) / 2.0).max(px(6.0));
         add_visual(
             c,
@@ -648,7 +460,7 @@ pub(super) fn draw_panel(
             c,
             layers,
             &label.brush.cast()?,
-            start_x + icon.width + px(6.0),
+            start_x + icon.width + icon_gap,
             pill_y + (pill_h - label.height) / 2.0,
             label.width,
             label.height,
@@ -668,32 +480,7 @@ pub(super) fn draw_panel(
         (geometry.width - pad_x * 2.0).max(0.0),
         px(1.0).max(1.0),
     )?;
-
-    let view = view_for(active);
-    debug_assert_eq!(view.tab(), active);
-    let mut ctx = ViewContext {
-        bounds: ViewBounds {
-            width: geometry.width,
-            top: header_h + px(2.0),
-            height: (height - header_h - px(2.0)).max(0.0),
-            scale: geometry.scale,
-            light: geometry.light,
-            ink: geometry.ink(),
-            control_fill: geometry.control_fill(),
-            border: geometry.border(),
-        },
-        geometry,
-        track,
-        cover,
-        clipboard,
-        clipboard_scroll,
-        copied_index,
-        shelf,
-        shelf_scroll,
-        shelf_drag_hovering,
-        hits,
-    };
-    view.render(gfx, layers, &mut ctx)
+    Ok(header_h)
 }
 
 #[derive(Default)]
@@ -844,6 +631,58 @@ fn start_popup_collapse(
 }
 
 impl MenuBar {
+    /// Renders the expanded notch panel: segmented header plus either Muelle's
+    /// full native player (when Media is active with a track) or the modular `NotchView`.
+    pub(super) fn draw_notch_panel(
+        &mut self,
+        gfx: &Gfx,
+        layers: &VisualCollection,
+        geometry: IslandGeometry,
+        height: f32,
+        active: NotchTab,
+        media: Option<(&Track, Option<&CompositionSurfaceBrush>)>,
+    ) -> Result<()> {
+        let header_h = draw_tab_header(gfx, layers, geometry, active, &mut self.island_hits)?;
+        if active == NotchTab::Media
+            && let Some((track, cover)) = media
+        {
+            let body = gfx.compositor.CreateContainerVisual()?;
+            body.SetSize(Vector2::new(geometry.width, (height - header_h).max(0.0)))?;
+            body.SetOffset(Vector3::new(0.0, header_h, 0.0))?;
+            let player_geometry = IslandGeometry {
+                top: geometry.top + header_h,
+                ..geometry
+            };
+            self.draw_player(gfx, &body.Children()?, player_geometry, track, cover)?;
+            layers.InsertAtTop(&body)?;
+            return Ok(());
+        }
+        let px = |v: f32| geometry.px(v);
+        let view = view_for(active);
+        debug_assert_eq!(view.tab(), active);
+        let mut ctx = ViewContext {
+            bounds: ViewBounds {
+                width: geometry.width,
+                top: header_h + px(2.0),
+                height: (height - header_h - px(2.0)).max(0.0),
+                scale: geometry.scale,
+                light: geometry.light,
+                ink: geometry.ink(),
+                control_fill: geometry.control_fill(),
+                border: geometry.border(),
+            },
+            geometry,
+            clipboard: self.clipboard.as_ref(),
+            clipboard_scroll: self.notch.clipboard_scroll,
+            copied_index: self.notch.copied_index,
+            shelf: self.shelf.as_ref(),
+            shelf_scroll: self.notch.shelf_scroll,
+            shelf_drag_hovering: self.notch.shelf_drag_hovering,
+            hits: &mut self.island_hits,
+        };
+        view.render(gfx, layers, &mut ctx)
+    }
+
     pub(super) fn notch_cancel_hover(&mut self) {
         self.notch.hover_target = None;
         kill_timer_flag(self.hwnd, HOVER_TIMER, &mut self.notch.hover_timer);
@@ -894,7 +733,7 @@ impl MenuBar {
     /// OLE `DragEnter` / `DragOver` with `CF_HDROP`: expands the notch directly to
     /// the File Shelf tab when files enter the notch or panel zone.
     pub fn shelf_drag_over(&mut self, gfx: &Gfx, x: i32, y: i32) -> Result<DROPEFFECT> {
-        if !self.point_hits_notch_drop_zone(x, y) {
+        if !self.visible || !self.point_hits_notch_drop_zone(x, y) {
             if self.notch.shelf_drag_hovering {
                 self.notch.shelf_drag_hovering = false;
                 self.refresh(gfx)?;
@@ -926,8 +765,10 @@ impl MenuBar {
         y: i32,
     ) -> Result<DROPEFFECT> {
         self.notch.shelf_drag_hovering = false;
-        if !self.point_hits_notch_drop_zone(x, y) {
-            self.refresh(gfx)?;
+        if !self.visible || !self.point_hits_notch_drop_zone(x, y) {
+            if self.visible {
+                self.refresh(gfx)?;
+            }
             return Ok(DROPEFFECT_NONE);
         }
         if let Some(shelf) = &mut self.shelf {
@@ -1056,7 +897,11 @@ impl MenuBar {
         if self.panel == Some(Island::Notch(NotchTab::Clipboard)) {
             self.notch_cancel_copied_feedback();
             self.refresh(gfx)?;
-        } else {
+        } else if self
+            .mirrors
+            .iter()
+            .any(|mirror| mirror.panel == Some(Island::Notch(NotchTab::Clipboard)))
+        {
             self.sync_mirrors(gfx);
         }
         Ok(())
@@ -1177,9 +1022,17 @@ impl MenuBar {
         })
     }
 
-    /// Tracks pointer dwell over a compact notch trigger to open it smoothly on hover.
+    fn same_trigger_panel(open: Option<Island>, target: Island) -> bool {
+        match (open, target) {
+            (Some(Island::Notch(_)), Island::Notch(_)) => true,
+            (Some(current), next) => current == next,
+            (None, _) => false,
+        }
+    }
+
+    /// Tracks pointer dwell over compact notch triggers to open or switch panels on hover.
     pub(super) fn notch_track_hover(&mut self, x: f32, y: f32) {
-        if self.panel.is_some() || self.volume_drag.is_some() || self.seeking() {
+        if !self.visible || self.volume_drag.is_some() || self.seeking() || self.shelf_dragging() {
             self.notch_cancel_hover();
             return;
         }
@@ -1187,19 +1040,26 @@ impl MenuBar {
             self.notch_cancel_hover();
             return;
         };
+        if Self::same_trigger_panel(self.panel, target) {
+            self.notch_cancel_hover();
+            return;
+        }
         track_leave(self.hwnd);
         if self.notch.hover_target == Some(target) && self.notch.hover_timer {
             return;
         }
         self.notch.hover_target = Some(target);
-        // SAFETY: One-shot hover dwell timer on this live window; cancelled in tick/leave.
-        let armed = unsafe {
-            SetTimer(Some(self.hwnd), HOVER_TIMER, HOVER_OPEN_DELAY_MS, None) != 0
+        let delay = if self.panel.is_some() {
+            HOVER_SWITCH_DELAY_MS
+        } else {
+            HOVER_OPEN_DELAY_MS
         };
+        // SAFETY: One-shot hover dwell timer on this live window; cancelled in tick/leave.
+        let armed = unsafe { SetTimer(Some(self.hwnd), HOVER_TIMER, delay, None) != 0 };
         self.notch.hover_timer = armed;
     }
 
-    /// Fires once after `HOVER_OPEN_DELAY_MS` when the pointer rests on the notch.
+    /// Fires once after the hover dwell delay when the pointer rests on a notch segment.
     pub fn notch_hover_tick(&mut self, gfx: &Gfx) -> Result<()> {
         let target = self.notch.hover_target.take();
         kill_timer_flag(self.hwnd, HOVER_TIMER, &mut self.notch.hover_timer);
@@ -1213,12 +1073,20 @@ impl MenuBar {
     }
 
     fn notch_hover_commit(&mut self, gfx: &Gfx, target: Island, point: POINT) -> Result<()> {
-        if self.panel.is_some() || !self.visible || (self.auto_hide && !self.revealed) {
+        if !self.visible
+            || (self.auto_hide && !self.revealed)
+            || self.volume_drag.is_some()
+            || self.seeking()
+            || self.shelf_dragging()
+        {
             return Ok(());
         }
         let x = (point.x - self.bounds.left) as f32;
         let y = (point.y - self.bounds.top) as f32;
         if self.compact_trigger_at(x, y) != Some(target) {
+            return Ok(());
+        }
+        if Self::same_trigger_panel(self.panel, target) {
             return Ok(());
         }
         self.notch_cancel_collapse();
@@ -1354,9 +1222,13 @@ mod tests {
         for tab in NotchTab::ALL {
             let view = view_for(tab);
             assert_eq!(view.tab(), tab);
-            assert!(panel_height(tab) > HEADER_HEIGHT);
+            assert!(panel_height(tab, false) > HEADER_HEIGHT);
             assert!(!tab.label().is_empty());
         }
+        assert_eq!(
+            panel_height(NotchTab::Media, true),
+            HEADER_HEIGHT + PLAYER_HEIGHT
+        );
     }
 
     #[test]
@@ -1379,25 +1251,26 @@ mod tests {
     }
 
     #[test]
-    fn hub_span_appends_only_when_room_remains() {
+    fn padded_notch_span_clears_curved_shoulders_within_bounds() {
         let bounds = Span {
             left: 100.0,
             right: 600.0,
         };
-        let existing = Span {
+        let inner = Span {
             left: 250.0,
             right: 450.0,
         };
-        let Some(hub) = append_hub_span(bounds, existing, 1.0) else {
-            panic!("hub should fit beside trigger");
-        };
-        assert!(hub.left > existing.right && hub.right <= bounds.right);
+        let padded = padded_notch_span(inner, bounds, 1.0);
+        assert_eq!(padded.left, inner.left - SHOULDER_PAD);
+        assert_eq!(padded.right, inner.right + SHOULDER_PAD);
 
         let tight = Span {
-            left: 250.0,
-            right: 585.0,
+            left: 102.0,
+            right: 598.0,
         };
-        assert!(append_hub_span(bounds, tight, 1.0).is_none());
+        let clamped = padded_notch_span(tight, bounds, 1.0);
+        assert_eq!(clamped.left, bounds.left);
+        assert_eq!(clamped.right, bounds.right);
     }
 
     #[test]
@@ -1434,11 +1307,17 @@ mod tests {
         let bar_height = bar.bounds.bottom - bar.bounds.top;
         assert_eq!(bar.visual_height, bar_height);
 
-        // Hovering arms the one-shot dwell timer; leaving cancels it back to idle.
+        // While hidden (fullscreen), hover tracking must stay idle.
+        bar.notch_track_hover(trigger_x, trigger_y);
+        assert!(bar.notch.timers_idle());
+
+        // When visible, hovering arms the one-shot dwell timer; leaving cancels it.
+        bar.visible = true;
         bar.notch_track_hover(trigger_x, trigger_y);
         assert!(bar.notch.hover_timer);
         bar.notch_track_hover(0.0, trigger_y);
         assert!(bar.notch.timers_idle());
+        bar.visible = false;
 
         // Clicking expands the notch to Media and exposes all three tab hits.
         bar.click(&gfx, trigger_x, trigger_y)?;
@@ -1511,7 +1390,7 @@ mod tests {
             }
         }
 
-        // Open Media tab with a synthetic SMTC track (title, artist, artwork, controls).
+        // Open Media tab with a synthetic SMTC track (unified full player + progress bar).
         let mut look = bar.look.clone().context("initial look")?;
         look.track = Some(Track::test_fixture());
         look.panel = Some(Island::Notch(NotchTab::Media));
@@ -1519,10 +1398,11 @@ mod tests {
         bar.apply_look(&gfx, look.clone())?;
 
         assert!(bar.cover.is_some());
+        assert!(bar.progress_controls.is_some());
         for expected in [
-            MediaControl::Previous,
-            MediaControl::PlayPause,
-            MediaControl::Next,
+            super::super::MediaControl::Previous,
+            super::super::MediaControl::PlayPause,
+            super::super::MediaControl::Next,
         ] {
             assert!(bar.island_hits.iter().any(|hit| matches!(
                 hit.action,
@@ -1530,6 +1410,65 @@ mod tests {
                     if std::mem::discriminant(&control) == std::mem::discriminant(&expected)
             )));
         }
+
+        // Hover switching between compact segments (Notch -> Usage -> Notch).
+        let mut with_usage = look.clone();
+        with_usage.usage_enabled = true;
+        with_usage.active_providers.0[crate::usage::Provider::Claude as usize] = true;
+        with_usage.usage.providers[crate::usage::Provider::Claude as usize] =
+            crate::usage::ProviderUsage {
+                state: crate::usage::State::Ready,
+                windows: vec![crate::usage::Window {
+                    label: None,
+                    minutes: 300,
+                    used_percent: 25,
+                    resets_at: None,
+                }],
+                fetched_at: Some(std::time::SystemTime::now()),
+                local_account: None,
+            };
+        bar.apply_look(&gfx, with_usage)?;
+        let usage_bounds = bar
+            .island_hits
+            .iter()
+            .find(|hit| matches!(hit.action, IslandAction::Toggle(Island::Usage)))
+            .context("missing usage trigger hit")?
+            .bounds;
+        bar.visible = true;
+        // Hovering Usage while Notch is open arms hover switching toward Usage.
+        bar.notch_track_hover(
+            (usage_bounds.0 + usage_bounds.2) / 2.0,
+            (usage_bounds.1 + usage_bounds.3) / 2.0,
+        );
+        assert!(bar.notch.hover_timer);
+        assert_eq!(bar.notch.hover_target, Some(Island::Usage));
+
+        // Hovering Notch while Usage is open switches cleanly back to Notch.
+        bar.panel = Some(Island::Usage);
+        let notch_bounds = bar
+            .island_hits
+            .iter()
+            .find(|hit| matches!(hit.action, IslandAction::Toggle(Island::Notch(_))))
+            .context("missing notch trigger hit")?
+            .bounds;
+        let notch_pt = POINT {
+            x: bar.bounds.left + ((notch_bounds.0 + notch_bounds.2) / 2.0) as i32,
+            y: bar.bounds.top + ((notch_bounds.1 + notch_bounds.3) / 2.0) as i32,
+        };
+        bar.notch_track_hover(
+            (notch_bounds.0 + notch_bounds.2) / 2.0,
+            (notch_bounds.1 + notch_bounds.3) / 2.0,
+        );
+        assert!(bar.notch.hover_timer);
+        bar.notch_hover_commit(&gfx, Island::Notch(NotchTab::Media), notch_pt)?;
+        assert_eq!(bar.panel, Some(Island::Notch(NotchTab::Media)));
+
+        // Entering fullscreen closes the open panel and releases hooks/timers.
+        bar.set_visible(false)?;
+        assert!(bar.panel.is_none());
+        assert_eq!(bar.panel_span.width(), 0.0);
+        assert!(bar.outside_click_hook.is_none());
+        assert!(bar.notch.timers_idle());
 
         // Switch to Clipboard tab and verify visible rows + scroll offset.
         look.panel = Some(Island::Notch(NotchTab::Clipboard));
@@ -1595,7 +1534,12 @@ mod tests {
         let drop_x = bar.bounds.left + ((bar.triggers_span.left + bar.triggers_span.right) / 2.0) as i32;
         let drop_y = bar.bounds.top + ((bar.bounds.bottom - bar.bounds.top) / 2);
 
-        // Dragging over the collapsed notch expands directly to the File Shelf tab.
+        // Hidden bar (fullscreen game/video) rejects drops without expanding.
+        assert_eq!(bar.shelf_drag_over(&gfx, drop_x, drop_y)?, DROPEFFECT_NONE);
+        assert!(bar.panel.is_none());
+
+        // Visible bar expands directly to File Shelf on drag-over.
+        bar.visible = true;
         assert_eq!(bar.shelf_drag_over(&gfx, drop_x, drop_y)?, DROPEFFECT_COPY);
         assert_eq!(bar.panel, Some(Island::Notch(NotchTab::FileShelf)));
         assert!(bar.notch.shelf_drag_hovering);
@@ -1614,6 +1558,7 @@ mod tests {
             )?,
             DROPEFFECT_COPY
         );
+        bar.visible = false;
         assert!(!bar.notch.shelf_drag_hovering);
         assert_eq!(bar.shelf.as_ref().map(|s| s.items().len()), Some(2));
         assert!(

@@ -67,7 +67,10 @@ fn space_action(key: u16, repeated: bool, modified: bool) -> bool {
 
 impl MenuBar {
     fn music_shown(&self) -> bool {
-        self.panel == Some(Island::Music)
+        matches!(
+            self.panel,
+            Some(Island::Music | Island::Notch(super::notch::NotchTab::Media))
+        ) && self.look.as_ref().is_some_and(|look| look.track.is_some())
             && self.visible
             && (!self.auto_hide || self.revealed)
             && self.panel_span.width() > 0.0

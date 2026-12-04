@@ -28,7 +28,16 @@ pub(super) const MAX_ENTRIES: usize = 20;
 /// Cap each stored snippet to protect the < 40 MB RAM budget.
 pub(super) const MAX_ENTRY_CHARS: usize = 4096;
 pub(super) const VISIBLE_ROWS: usize = 5;
-pub(super) const CONTENT_HEIGHT: f32 = 216.0;
+const TOP_PAD: f32 = 10.0;
+const ROW_HEIGHT: f32 = 32.0;
+const ROW_GAP: f32 = 6.0;
+const FOOTER_HEIGHT: f32 = 18.0;
+const BOTTOM_PAD: f32 = 14.0;
+/// Exact sum of top pad, 5 rows + gaps, footer and bottom radius clearance.
+pub(super) const CONTENT_HEIGHT: f32 =
+    TOP_PAD + VISIBLE_ROWS as f32 * ROW_HEIGHT + (VISIBLE_ROWS - 1) as f32 * ROW_GAP
+        + FOOTER_HEIGHT
+        + BOTTOM_PAD;
 pub(super) const FEEDBACK_TIMER: usize = 10;
 pub(super) const FEEDBACK_MS: u32 = 1_100;
 pub(super) const WM_CLIPBOARDUPDATE: u32 = 0x031D;
@@ -349,9 +358,9 @@ pub(super) fn draw_tab(
     let start = scroll.min(max_scroll);
     let end = (start + VISIBLE_ROWS).min(total);
     let row_w = (bounds.width - pad * 2.0).max(0.0);
-    let row_h = px(32.0);
-    let row_gap = px(5.0);
-    let mut y = bounds.top + px(8.0);
+    let row_h = px(ROW_HEIGHT);
+    let row_gap = px(ROW_GAP);
+    let mut y = bounds.top + px(TOP_PAD);
 
     let copied_fill = if bounds.light {
         rgba(22, 138, 72, 28)
@@ -439,7 +448,7 @@ pub(super) fn draw_tab(
             layers,
             &footer,
             pad + row_w - px(4.0),
-            bounds.top + bounds.height - px(18.0),
+            bounds.top + bounds.height - px(BOTTOM_PAD + 14.0),
             bounds.scale,
             9.5,
             false,
