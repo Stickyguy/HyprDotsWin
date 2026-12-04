@@ -92,6 +92,9 @@ pub struct Config {
     pub jump_lists: bool,
     /// macOS-style bar across the top with the clock and status items.
     pub menu_bar: bool,
+    /// Hide the full-width top menu bar strip and keep only the floating top
+    /// notch (clock + status + Media/Clipboard/Shelf/System). Enabled by default.
+    pub notch_only: bool,
     /// Keep the menu bar off screen until the pointer touches the top edge.
     pub menu_bar_auto_hide: bool,
     /// Intelligent hiding of the menu bar, as the dock's (issue #61): it
@@ -566,6 +569,7 @@ impl Default for Config {
             show_other_workspaces: false,
             jump_lists: true,
             menu_bar: true,
+            notch_only: true,
             menu_bar_auto_hide: false,
             menu_bar_smart_hide: false,
             ai_usage: true,

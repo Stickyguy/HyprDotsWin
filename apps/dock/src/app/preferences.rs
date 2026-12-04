@@ -342,6 +342,7 @@ impl App {
     pub(super) fn apply_menu_bar_setting(&mut self) {
         let widgets = MenuBarWidgets {
             island_style: self.config.menu_bar_island_style,
+            notch_only: self.config.notch_only,
             notifications: self.config.menu_bar_notifications,
             system_monitor: self.config.menu_bar_system_monitor,
         };
@@ -404,7 +405,7 @@ impl App {
 
     /// Shows the name of the app in front, as the macOS menu bar does.
     pub(super) fn update_menu_bar_app(&mut self) -> Result<()> {
-        if self.menubar.is_none() {
+        if self.menubar.is_none() || self.config.notch_only {
             return Ok(());
         }
         let front = tracker::foreground_window();

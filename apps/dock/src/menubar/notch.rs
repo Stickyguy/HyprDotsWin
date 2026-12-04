@@ -29,10 +29,12 @@ use windows::{
 use windows_numerics::{Vector2, Vector3};
 
 use super::{
-    ExitAnimation, Gfx, Island, IslandAction, IslandGeometry, IslandHit, MenuBar, Span, Track,
-    add_panel_text, add_rounded_box, add_visual, clipboard, hit_zones, rgba, set_hit_zones, shelf,
+    ExitAnimation, Gfx, Island, IslandAction, IslandGeometry, IslandHit, Look, MenuBar, Span,
+    add_panel_text, add_panel_text_right, add_rounded_box, add_visual, clipboard, glyph, hit_zones,
+    rgba, set_hit_zones, shelf,
 };
 use crate::gfx::Ink;
+use muelle_shell::{launcher, status::Network};
 
 pub(super) const HOVER_TIMER: usize = 8;
 pub(super) const COLLAPSE_TIMER: usize = 9;
@@ -46,9 +48,9 @@ const COLLAPSE_MS: u32 = 140;
 // Recovery only; normal completion comes from the compositor batch.
 const COLLAPSE_FALLBACK_MS: u32 = COLLAPSE_MS + 200;
 
-pub(super) const PANEL_WIDTH: f32 = 428.0;
+pub(super) const PANEL_WIDTH: f32 = 440.0;
 pub(super) const HEADER_HEIGHT: f32 = 44.0;
-const COMPACT_ANCHOR_WIDTH: f32 = 140.0;
+const COMPACT_ANCHOR_WIDTH: f32 = 148.0;
 /// Extra outer wing padding so compact notch contents stay well inside `island_mask`'s curved shoulders.
 pub(super) const SHOULDER_PAD: f32 = 10.0;
 const PLAYER_HEIGHT: f32 = 180.0;
@@ -60,16 +62,18 @@ pub(super) enum NotchTab {
     Media,
     Clipboard,
     FileShelf,
+    System,
 }
 
 impl NotchTab {
-    pub(super) const ALL: [Self; 3] = [Self::Media, Self::Clipboard, Self::FileShelf];
+    pub(super) const ALL: [Self; 4] = [Self::Media, Self::Clipboard, Self::FileShelf, Self::System];
 
     pub(super) const fn label(self) -> &'static str {
         match self {
             Self::Media => "Media",
             Self::Clipboard => "Clipboard",
-            Self::FileShelf => "File Shelf",
+            Self::FileShelf => "Shelf",
+            Self::System => "System",
         }
     }
 
@@ -78,8 +82,21 @@ impl NotchTab {
             Self::Media => '\u{E8D6}',     // MusicNote
             Self::Clipboard => '\u{E77F}', // Paste
             Self::FileShelf => '\u{E8B7}', // Folder
+            Self::System => '\u{E713}',    // Settings / System control
         }
     }
+}
+
+/// Interactive system actions exposed inside the expanded `System` tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SystemControl {
+    Clock,
+    Network,
+    Volume,
+    QuickSettings,
+    Bluetooth,
+    Power,
+    Notifications,
 }
 
 /// Geometry and theme values handed to each modular notch section view.
@@ -105,6 +122,7 @@ impl ViewBounds {
 pub(super) struct ViewContext<'a> {
     pub bounds: ViewBounds,
     pub geometry: IslandGeometry,
+    pub look: &'a Look,
     pub clipboard: Option<&'a clipboard::ClipboardHistory>,
     pub clipboard_scroll: usize,
     pub copied_index: Option<usize>,
@@ -309,15 +327,218 @@ fn render_empty_card(
     Ok(())
 }
 
+struct SystemView;
+
+impl NotchView for SystemView {
+    fn tab(&self) -> NotchTab {
+        NotchTab::System
+    }
+
+    fn content_height(&self) -> f32 {
+        214.0
+    }
+
+    fn render(
+        &self,
+        gfx: &Gfx,
+        layers: &VisualCollection,
+        ctx: &mut ViewContext<'_>,
+    ) -> Result<()> {
+        let bounds = ctx.bounds;
+        let c = &gfx.compositor;
+        let px = |v: f32| bounds.px(v);
+        let pad = px(14.0);
+        let card_w = (bounds.width - pad * 2.0).max(0.0);
+
+        // Top card: live clock (minute-synced) + date + optional system monitor readout.
+        let clock_h = px(62.0);
+        let clock_y = bounds.top + px(8.0);
+        add_rounded_box(
+            c,
+            layers,
+            pad,
+            clock_y,
+            card_w,
+            clock_h,
+            px(12.0),
+            bounds.control_fill,
+            Some(bounds.border),
+        )?;
+        let time_text = if ctx.look.clock_time.is_empty() {
+            ctx.look.clock.as_str()
+        } else {
+            ctx.look.clock_time.as_str()
+        };
+        let time_lbl = add_panel_text(
+            gfx,
+            layers,
+            time_text,
+            pad + px(16.0),
+            clock_y + px(12.0),
+            bounds.scale,
+            22.0,
+            true,
+            bounds.ink,
+            0.96,
+        )?;
+        if !ctx.look.clock_date.is_empty() {
+            add_panel_text(
+                gfx,
+                layers,
+                &ctx.look.clock_date,
+                pad + px(24.0) + time_lbl.width,
+                clock_y + px(17.0),
+                bounds.scale,
+                12.5,
+                false,
+                bounds.ink,
+                0.76,
+            )?;
+        }
+        if let Some(lines) = &ctx.look.monitor {
+            let summary = format!("{} · {}", lines[0], lines[1]);
+            add_panel_text_right(
+                gfx,
+                layers,
+                &summary,
+                pad + card_w - px(14.0),
+                clock_y + px(38.0),
+                bounds.scale,
+                10.0,
+                false,
+                bounds.ink,
+                0.58,
+            )?;
+        } else {
+            add_panel_text_right(
+                gfx,
+                layers,
+                "Calendar & Alerts",
+                pad + card_w - px(14.0),
+                clock_y + px(38.0),
+                bounds.scale,
+                10.0,
+                false,
+                bounds.ink,
+                0.52,
+            )?;
+        }
+        ctx.hits.push(ctx.geometry.hit(
+            pad,
+            clock_y,
+            card_w,
+            clock_h,
+            IslandAction::System(SystemControl::Clock),
+        ));
+
+        // 2x3 quick-control grid reusing Muelle's existing event-driven status providers.
+        let status = ctx.look.status;
+        let (net_glyph, net_label) = match status.network {
+            Network::Wifi { .. } => ('\u{E701}', "Wi-Fi"),
+            Network::Ethernet => (glyph::ETHERNET, "Ethernet"),
+            Network::Offline => (glyph::OFFLINE, "Offline"),
+        };
+        let (vol_glyph, vol_label) = match status.volume {
+            Some(v) if v.muted => (glyph::MUTE, "Muted".to_owned()),
+            Some(v) => (
+                glyph::VOLUME[usize::from(v.level.min(3))],
+                format!("Vol {}%", v.percent),
+            ),
+            None => (glyph::MUTE, "No Audio".to_owned()),
+        };
+        let bt_label = if status.bluetooth_on {
+            "BT On"
+        } else {
+            "Bluetooth"
+        };
+        let power_label = match ctx.look.battery {
+            Some(bat) if bat.charging => format!("{}% ⚡", bat.percent),
+            Some(bat) => format!("Bat {}%", bat.percent),
+            None => "Power".to_owned(),
+        };
+        let tiles: [(char, String, SystemControl); 6] = [
+            (net_glyph, net_label.to_owned(), SystemControl::Network),
+            (vol_glyph, vol_label, SystemControl::Volume),
+            ('\u{E713}', "Quick Settings".to_owned(), SystemControl::QuickSettings),
+            (glyph::BLUETOOTH, bt_label.to_owned(), SystemControl::Bluetooth),
+            ('\u{E83F}', power_label, SystemControl::Power),
+            (glyph::NOTIFICATIONS, "Notifications".to_owned(), SystemControl::Notifications),
+        ];
+
+        let cols = 3usize;
+        let gap = px(8.0);
+        let tile_w = ((card_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let tile_h = px(54.0);
+        let grid_y = clock_y + clock_h + px(10.0);
+
+        for (index, (icon_char, label, control)) in tiles.into_iter().enumerate() {
+            let col = index % cols;
+            let row = index / cols;
+            let x = pad + (tile_w + gap) * col as f32;
+            let y = grid_y + (tile_h + gap) * row as f32;
+            add_rounded_box(
+                c,
+                layers,
+                x,
+                y,
+                tile_w,
+                tile_h,
+                px(10.0),
+                bounds.control_fill,
+                Some(bounds.border),
+            )?;
+            let icon = gfx.glyph_brush(&[(icon_char, 0.9)], bounds.scale, bounds.ink)?;
+            add_visual(
+                c,
+                layers,
+                &icon.brush.cast()?,
+                x + (tile_w - icon.width) / 2.0,
+                y + px(9.0),
+                icon.width,
+                icon.height,
+            )?;
+            let text = gfx.text_brush_fitted(
+                &label,
+                bounds.scale,
+                10.5,
+                false,
+                bounds.ink,
+                (tile_w - px(12.0)).max(px(24.0)),
+            )?;
+            add_visual(
+                c,
+                layers,
+                &text.brush.cast()?,
+                x + (tile_w - text.width) / 2.0,
+                y + tile_h - text.height - px(8.0),
+                text.width,
+                text.height,
+            )?
+            .SetOpacity(0.84)?;
+            ctx.hits.push(ctx.geometry.hit(
+                x,
+                y,
+                tile_w,
+                tile_h,
+                IslandAction::System(control),
+            ));
+        }
+
+        Ok(())
+    }
+}
+
 static MEDIA_VIEW: MediaEmptyView = MediaEmptyView;
 static CLIPBOARD_VIEW: ClipboardView = ClipboardView;
 static FILE_SHELF_VIEW: FileShelfView = FileShelfView;
+static SYSTEM_VIEW: SystemView = SystemView;
 
 pub(super) fn view_for(tab: NotchTab) -> &'static dyn NotchView {
     match tab {
         NotchTab::Media => &MEDIA_VIEW,
         NotchTab::Clipboard => &CLIPBOARD_VIEW,
         NotchTab::FileShelf => &FILE_SHELF_VIEW,
+        NotchTab::System => &SYSTEM_VIEW,
     }
 }
 
@@ -356,7 +577,107 @@ pub(super) fn padded_notch_span(inner: Span, bounds: Span, scale: f32) -> Span {
     }
 }
 
-/// Compact notch contents when hosting only the idle hub anchor.
+/// Compact notch contents in `notch_only` idle mode: minute-synced clock +
+/// minimal status indicator (network + optional battery/privacy).
+pub(super) fn draw_compact_clock_pill(
+    gfx: &Gfx,
+    layers: &VisualCollection,
+    geometry: IslandGeometry,
+    compact_height: f32,
+    look: &Look,
+) -> Result<()> {
+    let c = &gfx.compositor;
+    let px = |v: f32| geometry.px(v);
+    let ink = geometry.ink();
+    let time_str = if look.clock_time.is_empty() {
+        look.clock.as_str()
+    } else {
+        look.clock_time.as_str()
+    };
+    let time = gfx.text_brush_fitted(
+        time_str,
+        geometry.scale,
+        11.5,
+        true,
+        ink,
+        (geometry.width - px(52.0)).max(px(32.0)),
+    )?;
+    let net_char = match look.status.network {
+        Network::Wifi { .. } => '\u{E701}',
+        Network::Ethernet => glyph::ETHERNET,
+        Network::Offline => glyph::OFFLINE,
+    };
+    let net = gfx.glyph_brush(&[(net_char, 0.78)], geometry.scale, ink)?;
+    let battery_lbl = look
+        .battery
+        .map(|bat| gfx.text_brush_sized(&format!("{}%", bat.percent), geometry.scale, 10.5, false, ink))
+        .transpose()?;
+    let gap = px(7.0);
+    let privacy_active = look.status.privacy.microphone || look.status.privacy.camera;
+    let dot_size = if privacy_active { px(5.0) } else { 0.0 };
+    let total_w = time.width
+        + gap
+        + net.width
+        + battery_lbl.as_ref().map_or(0.0, |b| gap + b.width)
+        + if privacy_active { gap + dot_size } else { 0.0 };
+    let mut x = ((geometry.width - total_w) / 2.0).max(px(6.0));
+    add_visual(
+        c,
+        layers,
+        &time.brush.cast()?,
+        x,
+        (compact_height - time.height) / 2.0,
+        time.width,
+        time.height,
+    )?;
+    x += time.width + gap;
+    add_visual(
+        c,
+        layers,
+        &net.brush.cast()?,
+        x,
+        (compact_height - net.height) / 2.0,
+        net.width,
+        net.height,
+    )?;
+    x += net.width;
+    if let Some(bat) = battery_lbl {
+        x += gap;
+        add_visual(
+            c,
+            layers,
+            &bat.brush.cast()?,
+            x,
+            (compact_height - bat.height) / 2.0,
+            bat.width,
+            bat.height,
+        )?
+        .SetOpacity(0.8)?;
+        x += bat.width;
+    }
+    if privacy_active {
+        x += gap;
+        let color = if look.status.privacy.camera {
+            rgba(52, 199, 89, 255)
+        } else {
+            rgba(255, 149, 0, 255)
+        };
+        add_rounded_box(
+            c,
+            layers,
+            x,
+            (compact_height - dot_size) / 2.0,
+            dot_size,
+            dot_size,
+            dot_size / 2.0,
+            color,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+/// Compact notch contents when hosting only the idle hub anchor (classic menu bar mode).
 pub(super) fn draw_compact_anchor(
     gfx: &Gfx,
     layers: &VisualCollection,
@@ -638,13 +959,14 @@ impl MenuBar {
         gfx: &Gfx,
         layers: &VisualCollection,
         geometry: IslandGeometry,
-        height: f32,
         active: NotchTab,
-        media: Option<(&Track, Option<&CompositionSurfaceBrush>)>,
+        look: &Look,
+        cover: Option<&CompositionSurfaceBrush>,
     ) -> Result<()> {
+        let height = geometry.px(look.panel_height());
         let header_h = draw_tab_header(gfx, layers, geometry, active, &mut self.island_hits)?;
         if active == NotchTab::Media
-            && let Some((track, cover)) = media
+            && let Some(track) = &look.track
         {
             let body = gfx.compositor.CreateContainerVisual()?;
             body.SetSize(Vector2::new(geometry.width, (height - header_h).max(0.0)))?;
@@ -672,6 +994,7 @@ impl MenuBar {
                 border: geometry.border(),
             },
             geometry,
+            look,
             clipboard: self.clipboard.as_ref(),
             clipboard_scroll: self.notch.clipboard_scroll,
             copied_index: self.notch.copied_index,
@@ -681,6 +1004,28 @@ impl MenuBar {
             hits: &mut self.island_hits,
         };
         view.render(gfx, layers, &mut ctx)
+    }
+
+    pub(super) fn notch_system_action(&mut self, gfx: &Gfx, control: SystemControl) -> Result<()> {
+        match control {
+            SystemControl::Clock => match &self.clock_target {
+                Some(target) if launcher::open(target).is_ok() => {}
+                _ => launcher::open_notifications(),
+            },
+            SystemControl::Network => launcher::open_network_list(),
+            SystemControl::Volume => {
+                if let Some(audio) = &mut self.audio {
+                    audio.toggle_mute()?;
+                    return self.audio_changed(gfx);
+                }
+                launcher::open_sound();
+            }
+            SystemControl::QuickSettings => launcher::open_quick_settings(),
+            SystemControl::Bluetooth => launcher::open_bluetooth(),
+            SystemControl::Power => launcher::open_power_settings(),
+            SystemControl::Notifications => launcher::open_notifications(),
+        }
+        Ok(())
     }
 
     pub(super) fn notch_cancel_hover(&mut self) {
@@ -1215,6 +1560,7 @@ impl MenuBar {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Track;
     use super::*;
 
     #[test]
@@ -1594,6 +1940,93 @@ mod tests {
 
         bar.dismiss_island(&gfx)?;
         assert!(bar.panel.is_none());
+        assert!(bar.notch.timers_idle());
+        Ok(())
+    }
+
+    #[test]
+    fn notch_only_hit_zones_pass_through_outside_notch() {
+        let zones = super::super::HitZones {
+            bar_top: 0,
+            bar_bottom: 28,
+            notch_only: true,
+            triggers: (880, 1040),
+            panel: (740, 1180),
+            panel_bottom: 260,
+            speaker: (0, 0),
+        };
+        // Top-left (browser tabs) and top-right (window close button) pass through.
+        assert!(zones.passes(100, 10));
+        assert!(zones.passes(1900, 10));
+        // Inside the compact notch pill stays interactive.
+        assert!(!zones.passes(960, 10));
+        // Inside the expanded panel stays interactive; beside/below passes through.
+        assert!(!zones.passes(960, 120));
+        assert!(zones.passes(500, 120));
+        assert!(zones.passes(960, 300));
+    }
+
+    #[test]
+    #[ignore = "Requires Windows desktop composition; keeps the bar hidden"]
+    fn native_notch_only_mode_shows_clock_pill_skips_bar_and_renders_system_tab() -> Result<()> {
+        use anyhow::Context;
+        use windows::Win32::System::WinRT::{
+            CreateDispatcherQueueController, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
+            DispatcherQueueOptions,
+        };
+
+        // SAFETY: Initializes the test thread's WinRT dispatcher queue.
+        let _queue = unsafe {
+            CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            })?
+        };
+        let gfx = Gfx::new()?;
+        let widgets = super::super::MenuBarWidgets {
+            notch_only: true,
+            ..super::super::MenuBarWidgets::default()
+        };
+        let mut bar = MenuBar::create(&gfx, false, false, false, widgets)?;
+        bar.set_visible(false)?;
+
+        // Zero full-width bar resources, zero reserved strip, always-visible idle clock pill.
+        assert!(bar.appbar.is_none());
+        assert!(bar.tray.is_none());
+        assert!(bar.reserved_strip().is_none());
+        assert!(bar.zones.is_empty());
+        assert!(bar.triggers_span.width() > 0.0);
+        let look = bar.look.as_ref().context("initial look")?;
+        assert!(!look.clock_time.is_empty());
+        assert!(!look.clock_date.is_empty());
+
+        // Expanding to the System tab renders clock/date and all quick controls.
+        let mut system_look = look.clone();
+        system_look.panel = Some(Island::Notch(NotchTab::System));
+        bar.panel = system_look.panel;
+        bar.apply_look(&gfx, system_look)?;
+        for control in [
+            SystemControl::Clock,
+            SystemControl::Network,
+            SystemControl::Volume,
+            SystemControl::QuickSettings,
+            SystemControl::Bluetooth,
+            SystemControl::Power,
+            SystemControl::Notifications,
+        ] {
+            assert!(
+                bar.island_hits
+                    .iter()
+                    .any(|hit| matches!(hit.action, IslandAction::System(c) if c == control)),
+                "missing system control hit {control:?}"
+            );
+        }
+
+        // Switching back to classic full-width bar restores bar zones cleanly.
+        bar.set_widgets(&gfx, super::super::MenuBarWidgets::default())?;
+        assert!(!bar.zones.is_empty());
+        bar.dismiss_island(&gfx)?;
         assert!(bar.notch.timers_idle());
         Ok(())
     }

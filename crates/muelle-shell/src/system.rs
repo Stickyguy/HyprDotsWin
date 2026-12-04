@@ -347,7 +347,7 @@ pub fn battery() -> Option<Battery> {
 
 /// Current date and time in the regional format of the user, e.g. "vie 13 nov  19:42".
 #[must_use]
-pub fn clock_text() -> String {
+pub fn clock_parts() -> (String, String) {
     use windows::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS};
     let mut date = [0u16; 64];
     let mut time = [0u16; 32];
@@ -368,7 +368,12 @@ pub fn clock_text() -> String {
     };
     let text =
         |buffer: &[u16], len: i32| String::from_utf16_lossy(&buffer[..(len - 1).max(0) as usize]);
-    format!("{}  {}", text(&date, date_len), text(&time, time_len))
+    (text(&date, date_len), text(&time, time_len))
+}
+
+pub fn clock_text() -> String {
+    let (date, time) = clock_parts();
+    format!("{date}  {time}")
 }
 
 #[cfg(test)]

@@ -169,6 +169,8 @@ static AUDIO_TICK_PENDING: AtomicBool = AtomicBool::new(false);
 struct HitZones {
     bar_top: i32,
     bar_bottom: i32,
+    /// When true, the top row is click-through everywhere outside `triggers`.
+    notch_only: bool,
     /// The island, from left to right.
     triggers: (i32, i32),
     /// The popup under it, with its bottom edge.
@@ -189,9 +191,12 @@ impl HitZones {
     }
 
     /// Whether the window lets the pointer through at `(x, y)`: below the
-    /// bar, beside or under its popup.
+    /// bar, beside or under its popup, and (in `notch_only` mode) beside the notch.
     fn passes(&self, x: i32, y: i32) -> bool {
-        y >= self.bar_bottom && (y >= self.panel_bottom || x < self.panel.0 || x >= self.panel.1)
+        if y < self.bar_bottom {
+            return self.notch_only && (x < self.triggers.0 || x >= self.triggers.1);
+        }
+        y >= self.panel_bottom || x < self.panel.0 || x >= self.panel.1
     }
 }
 
@@ -274,6 +279,8 @@ enum Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MenuBarWidgets {
     pub island_style: IslandStyle,
+    /// Hide the full-width top bar strip and render only the floating notch.
+    pub notch_only: bool,
     /// The notification bell at the right end (`Config::menu_bar_notifications`).
     pub notifications: bool,
     /// CPU, memory and network speed (`Config::menu_bar_system_monitor`).
@@ -284,6 +291,7 @@ impl Default for MenuBarWidgets {
     fn default() -> Self {
         Self {
             island_style: IslandStyle::Notch,
+            notch_only: false,
             notifications: false,
             system_monitor: false,
         }
@@ -322,6 +330,8 @@ struct Look {
     /// as macOS does on the menu bars of the other displays.
     dim_app: bool,
     clock: String,
+    clock_date: String,
+    clock_time: String,
     /// The input language indicator, when more than one is installed.
     input: Option<String>,
     battery: Option<Battery>,
@@ -459,6 +469,7 @@ enum IslandAction {
     RemoveShelf(usize),
     ClearShelf,
     ShelfDrag(usize),
+    System(notch::SystemControl),
     Media(MediaControl),
     Player(u64),
     Volume(VolumeTrack),
@@ -1502,12 +1513,14 @@ impl MenuBar {
             hwnd,
             _target: target,
             surface,
-            appbar: AppBar::register(hwnd, APPBAR_CALLBACK),
+            appbar: (!widgets.notch_only)
+                .then(|| AppBar::register(hwnd, APPBAR_CALLBACK))
+                .flatten(),
             app_name: String::new(),
             look: None,
             zones: Vec::new(),
             visible: true,
-            auto_hide,
+            auto_hide: auto_hide && !widgets.notch_only,
             hide_setting: auto_hide,
             smart: false,
             covered: false,
@@ -1570,10 +1583,10 @@ impl MenuBar {
             privacy_watch: primary
                 .then(|| status::watch_privacy(hwnd.0 as isize, REGISTRY_CHANGED))
                 .flatten(),
-            tray: primary
+            tray: (primary && !widgets.notch_only)
                 .then(|| tray::Watch::new(hwnd.0 as isize, TRAY_CHANGED))
                 .flatten(),
-            tray_registry: primary
+            tray_registry: (primary && !widgets.notch_only)
                 .then(|| {
                     RegistryWatch::new(
                         tray::registry_path(),
@@ -1586,7 +1599,7 @@ impl MenuBar {
             settings_watch: primary
                 .then(|| status::watch_taskbar_settings(hwnd.0 as isize, REGISTRY_CHANGED))
                 .flatten(),
-            search_watch: primary
+            search_watch: (primary && !widgets.notch_only)
                 .then(|| status::watch_search_settings(hwnd.0 as isize, REGISTRY_CHANGED))
                 .flatten(),
             _saver_watch: primary.then(|| muelle_shell::power::SaverWatch::new(hwnd.0 as isize)),
@@ -1687,7 +1700,8 @@ impl MenuBar {
 
     /// A change of setting applies at once, without animation.
     fn apply_hiding(&mut self) -> Result<()> {
-        self.auto_hide = self.hide_setting || (self.smart && self.covered);
+        self.auto_hide =
+            !self.widgets.notch_only && (self.hide_setting || (self.smart && self.covered));
         self.revealed = false;
         self.hide_until = None;
         // The reserved strip may change even when hiding does not.
@@ -1695,10 +1709,43 @@ impl MenuBar {
     }
 
     /// Whether the bar keeps a strip of the screen for itself, so windows
-    /// are maximized below it: only while it neither auto-hides nor hides
-    /// intelligently.
+    /// are maximized below it: never in `notch_only` mode, and only while it
+    /// neither auto-hides nor hides intelligently.
     fn reserves(&self) -> bool {
-        !self.hide_setting && !self.smart
+        !self.widgets.notch_only && !self.hide_setting && !self.smart
+    }
+
+    /// Drops bar-only watchers and AppBar registration when `notch_only` is on,
+    /// and lazily restores them if the user switches back to the full menu bar.
+    fn sync_bar_resources(&mut self) {
+        let primary = self.mirror.is_none();
+        if self.widgets.notch_only {
+            self.appbar = None;
+            self.tray = None;
+            self.tray_registry = None;
+            self.search_watch = None;
+        } else {
+            if self.appbar.is_none() {
+                self.appbar = AppBar::register(self.hwnd, APPBAR_CALLBACK);
+            }
+            if primary {
+                if self.tray.is_none() {
+                    self.tray = tray::Watch::new(self.hwnd.0 as isize, TRAY_CHANGED);
+                }
+                if self.tray_registry.is_none() {
+                    self.tray_registry = RegistryWatch::new(
+                        tray::registry_path(),
+                        true,
+                        self.hwnd.0 as isize,
+                        TRAY_REGISTRY_CHANGED,
+                    );
+                }
+                if self.search_watch.is_none() {
+                    self.search_watch =
+                        status::watch_search_settings(self.hwnd.0 as isize, REGISTRY_CHANGED);
+                }
+            }
+        }
     }
 
     /// Where the bar is on screen, shown or not.
@@ -1793,6 +1840,11 @@ impl MenuBar {
         mirror.source = Some(look.clone());
         // Whether there is a volume to slide, as on the primary bar.
         self.status = look.status;
+        if self.widgets != look.widgets {
+            self.widgets = look.widgets;
+            self.sync_bar_resources();
+            self.apply_hiding()?;
+        }
         self.apply_look(gfx, look)
     }
 
@@ -1893,7 +1945,7 @@ impl MenuBar {
             return Ok(());
         }
         self.covered = covered;
-        if !self.smart || self.hide_setting {
+        if self.widgets.notch_only || !self.smart || self.hide_setting {
             return Ok(());
         }
         if covered {
@@ -1997,7 +2049,12 @@ impl MenuBar {
         if self.widgets == widgets {
             return Ok(());
         }
+        let mode_changed = self.widgets.notch_only != widgets.notch_only;
         self.widgets = widgets;
+        if mode_changed {
+            self.sync_bar_resources();
+            self.apply_hiding()?;
+        }
         self.refresh(gfx)
     }
 
@@ -2218,10 +2275,13 @@ impl MenuBar {
             }
             self.release_volume(Some(y))?;
         }
-        let within_bar = point.x >= self.bounds.left
-            && point.x < self.bounds.right
-            && point.y >= self.bounds.top
-            && point.y < self.bounds.bottom;
+        let within_bar = point.y >= self.bounds.top
+            && point.y < self.bounds.bottom
+            && if self.widgets.notch_only {
+                x >= self.triggers_span.left && x < self.triggers_span.right
+            } else {
+                point.x >= self.bounds.left && point.x < self.bounds.right
+            };
         // Include the gap between the island and its popup so crossing it
         // does not close the popup before the pointer reaches its controls.
         let within_panel = self.panel.is_some()
@@ -2594,6 +2654,9 @@ impl MenuBar {
                     return self.notch_clear_shelf(gfx);
                 }
                 IslandAction::ShelfDrag(_) => return Ok(()), // Handled on press + drag move.
+                IslandAction::System(control) => {
+                    return self.notch_system_action(gfx, control);
+                }
                 IslandAction::Refresh => {
                     if let Some(usage) = &mut self.usage {
                         usage.refresh(true);
@@ -2788,6 +2851,8 @@ impl MenuBar {
             usage.refresh(false);
         }
         let appearance = appearance::menu_bar();
+        let (clock_date, clock_time) = system::clock_parts();
+        let clock = format!("{clock_date}  {clock_time}");
         let look = Look {
             tray: self
                 .tray
@@ -2808,7 +2873,9 @@ impl MenuBar {
                 && self
                     .active_display
                     .is_some_and(|display| display != monitor.screen),
-            clock: system::clock_text(),
+            clock,
+            clock_date,
+            clock_time,
             input: system::input_language(),
             battery: system::battery(),
             status: self.status,
@@ -2828,11 +2895,15 @@ impl MenuBar {
         self.apply_look(gfx, look)
     }
 
-    /// Samples only while the monitor is on and the bar shows; a hidden or
-    /// auto-hidden bar costs nothing (issue #64).
+    /// Samples only while the monitor is on and the bar shows; in `notch_only`
+    /// mode samples only while the System tab is open so idle CPU stays ~0%.
     fn sync_monitor(&mut self, shown: bool) {
         // A copy shows the primary bar's readings.
-        let wanted = self.widgets.system_monitor && shown && self.mirror.is_none();
+        let wanted = self.widgets.system_monitor
+            && shown
+            && self.mirror.is_none()
+            && (!self.widgets.notch_only
+                || self.panel == Some(Island::Notch(notch::NotchTab::System)));
         if wanted == self.monitor.is_some() {
             return;
         }
@@ -3137,6 +3208,11 @@ impl MenuBar {
             Y: visual_height,
         })?;
         let layers = root.Children()?;
+        self.zones.clear();
+        let mut left_end = px(SIDE_MARGIN);
+        let mut right = width - px(SIDE_MARGIN);
+        let mut speaker = None;
+        if !look.widgets.notch_only {
         // Without transparency the bar is solid, as macOS draws it with
         // "Reduce transparency".
         let fills = Theme::for_bar(appearance::Look {
@@ -3174,8 +3250,6 @@ impl MenuBar {
             Ok(visual)
         };
 
-        self.zones.clear();
-        let mut left_end = px(SIDE_MARGIN);
         let slop = px(HIT_SLOP);
         if !look.app_name.is_empty() {
             let name = gfx.text_brush_fitted(
@@ -3239,7 +3313,6 @@ impl MenuBar {
         }
 
         // Right side, from the edge inward.
-        let mut right = width - px(SIDE_MARGIN);
         let status = look.status;
         let symbol = |layers: &[(char, f32)]| gfx.glyph_brush(layers, scale, ink);
         let mut items: Vec<(LabelBrush, Action)> = Vec::new();
@@ -3347,7 +3420,6 @@ impl MenuBar {
         if status.buttons.widgets {
             items.push((symbol(&[(glyph::WIDGETS, 1.0)])?, Action::Widgets));
         }
-        let mut speaker = None;
         for (index, (item, action)) in items.iter().enumerate() {
             let zone_right = right;
             if let Some((_, label)) = battery_label
@@ -3370,6 +3442,7 @@ impl MenuBar {
                 self.zones.push((left - slop, zone_right + slop, *action));
             }
             right = left - px(ITEM_GAP);
+        }
         }
 
         let animate_open = look.panel.is_some()
@@ -3404,15 +3477,18 @@ impl MenuBar {
         } else {
             [(left_end, right), (0.0, 0.0)]
         };
-        self.walk_span = gaps
-            .into_iter()
-            .map(|(from, to)| Span {
-                left: from + clear,
-                right: to - clear,
-            })
-            .max_by(|a, b| a.width().total_cmp(&b.width()))
-            .filter(|span| span.width() >= px(120.0))
-            .unwrap_or_default();
+        self.walk_span = if look.widgets.notch_only {
+            Span::default()
+        } else {
+            gaps.into_iter()
+                .map(|(from, to)| Span {
+                    left: from + clear,
+                    right: to - clear,
+                })
+                .max_by(|a, b| a.width().total_cmp(&b.width()))
+                .filter(|span| span.width() >= px(120.0))
+                .unwrap_or_default()
+        };
         let speaker_zone = speaker.filter(|_| look.panel == Some(Island::Volume));
         self.volume_row_span = Span::default();
         if let Some((left, right)) = speaker_zone
@@ -3491,6 +3567,7 @@ impl MenuBar {
             Some(HitZones {
                 bar_top: screen.top,
                 bar_bottom: screen.top + height as i32,
+                notch_only: look.widgets.notch_only,
                 triggers: span(self.triggers_span.left, self.triggers_span.right),
                 panel: span(self.panel_span.left, self.panel_span.right),
                 panel_bottom: screen.top + clickable_height as i32,
@@ -3517,7 +3594,11 @@ impl MenuBar {
         animate_open: bool,
     ) -> Result<()> {
         let px = |logical: f32| (logical * look.scale).round();
-        let style = look.widgets.island_style;
+        let style = if look.widgets.notch_only {
+            IslandStyle::Notch
+        } else {
+            look.widgets.island_style
+        };
         let cover = if let Some(track) = &look.track {
             let cached =
                 self.cover
@@ -3724,6 +3805,14 @@ impl MenuBar {
                             track,
                             cover.as_ref(),
                         )?;
+                    } else if look.widgets.notch_only {
+                        notch::draw_compact_clock_pill(
+                            gfx,
+                            &content,
+                            geometry,
+                            compact_height,
+                            look,
+                        )?;
                     } else {
                         notch::draw_compact_anchor(gfx, &content, geometry, compact_height)?;
                     }
@@ -3812,14 +3901,7 @@ impl MenuBar {
                     self.draw_usage_panel(gfx, &content, geometry, height, look, &providers)?
                 }
                 Island::Notch(tab) => {
-                    self.draw_notch_panel(
-                        gfx,
-                        &content,
-                        geometry,
-                        height,
-                        tab,
-                        look.track.as_ref().map(|track| (track, cover.as_ref())),
-                    )?;
+                    self.draw_notch_panel(gfx, &content, geometry, tab, look, cover.as_ref())?;
                     if let Some(span) = volume_span {
                         let header_h = px(notch::HEADER_HEIGHT);
                         let volume_height = (height - header_h).max(px(120.0));
@@ -5689,6 +5771,7 @@ mod island_tests {
         let laptop = HitZones {
             bar_top: 0,
             bar_bottom: 35,
+            notch_only: false,
             triggers: (700, 1200),
             panel: (650, 1250),
             panel_bottom: 400,
@@ -5697,6 +5780,7 @@ mod island_tests {
         let monitor = HitZones {
             bar_top: 0,
             bar_bottom: 28,
+            notch_only: false,
             triggers: (2650, 3050),
             panel: (2600, 3100),
             panel_bottom: 330,

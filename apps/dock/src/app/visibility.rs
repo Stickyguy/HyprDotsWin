@@ -122,7 +122,7 @@ impl App {
         }
         // From the settings, not the live bar: at startup the dock is placed
         // before the bar exists, and it must not move once the bar appears.
-        if !self.config.menu_bar || self.config.menu_bar_auto_hide {
+        if !self.config.menu_bar || self.config.menu_bar_auto_hide || self.config.notch_only {
             return 0;
         }
         // With a copy of the bar on every display, each display has one.
