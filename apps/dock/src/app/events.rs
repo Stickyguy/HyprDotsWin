@@ -177,11 +177,12 @@ pub fn menu_bar_mirror_event(hwnd: HWND, event: crate::menubar::MirrorEvent) -> 
             match event {
                 MirrorEvent::Context(x, y) => bar.tray_context(x, y),
                 MirrorEvent::Press(x, y) => {
-                    if !bar.press_progress(&gfx, x, y)? {
+                    if !bar.press_progress(&gfx, x, y)? && !bar.press_shelf(x, y) {
                         bar.press_volume(&gfx, x, y)?;
                     }
                 }
                 MirrorEvent::Release(x, y) => {
+                    bar.cancel_shelf_drag();
                     let seek = bar.release_progress(Some(x));
                     let volume = bar.release_volume(Some(y))?;
                     if seek {
@@ -200,10 +201,16 @@ pub fn menu_bar_mirror_event(hwnd: HWND, event: crate::menubar::MirrorEvent) -> 
                     }
                 }
                 MirrorEvent::CaptureLost => {
+                    bar.cancel_shelf_drag();
                     bar.release_progress(None);
                     bar.release_volume(None)?;
                 }
-                MirrorEvent::PointerMoved(x, y) => bar.pointer_moved(&gfx, x, y)?,
+                MirrorEvent::PointerMoved(x, y) => {
+                    if let Some(path) = bar.take_shelf_drag_out(x, y) {
+                        return Ok(Some(Outside::ShelfDragOut(path)));
+                    }
+                    bar.pointer_moved(&gfx, x, y)?;
+                }
                 MirrorEvent::CheckPointer if !menu_open => bar.check_pointer(&gfx)?,
                 MirrorEvent::CheckPointer => {}
                 MirrorEvent::FinishHide(epoch) => bar.finish_hide(&gfx, epoch)?,
@@ -228,6 +235,7 @@ pub fn menu_bar_slider_press(x: f32, y: f32) {
     with_app("volumen", |app| {
         if let Some(bar) = &mut app.menubar
             && !bar.press_progress(&app.gfx, x, y)?
+            && !bar.press_shelf(x, y)
         {
             bar.press_volume(&app.gfx, x, y)?;
         }
@@ -245,6 +253,7 @@ pub fn menu_bar_scrolled(point: POINT, delta: i16) -> bool {
 pub fn menu_bar_slider_release(point: Option<(f32, f32)>) -> bool {
     with_app_value("control multimedia", |app| match &mut app.menubar {
         Some(bar) => {
+            bar.cancel_shelf_drag();
             let seek = bar.release_progress(point.map(|point| point.0));
             let volume = bar.release_volume(point.map(|point| point.1))?;
             if seek {
@@ -506,10 +515,53 @@ pub fn menu_bar_clipboard_feedback_tick() {
 }
 
 pub fn menu_bar_pointer_moved(x: f32, y: f32) {
-    with_app("barra superior", |app| match &mut app.menubar {
-        Some(bar) => bar.pointer_moved(&app.gfx, x, y),
-        None => Ok(()),
+    with_app_then("barra superior", |app| {
+        if let Some(bar) = &mut app.menubar {
+            if let Some(path) = bar.take_shelf_drag_out(x, y) {
+                return Ok(Some(Outside::ShelfDragOut(path)));
+            }
+            bar.pointer_moved(&app.gfx, x, y)?;
+        }
+        Ok(None)
     });
+}
+
+pub fn menu_bar_shelf_drag_enter(hwnd: isize, x: i32, y: i32) -> DROPEFFECT {
+    menu_bar_shelf_drag_over(hwnd, x, y)
+}
+
+pub fn menu_bar_shelf_drag_over(hwnd: isize, x: i32, y: i32) -> DROPEFFECT {
+    with_app_value("arrastre sobre File Shelf", |app| {
+        let gfx = app.gfx.clone();
+        let Some(primary) = app.menubar.as_mut() else {
+            return Ok(DROPEFFECT::default());
+        };
+        Ok(primary
+            .with_bar(&gfx, hwnd, |bar| bar.shelf_drag_over(&gfx, x, y))?
+            .unwrap_or_default())
+    })
+}
+
+pub fn menu_bar_shelf_drag_leave(hwnd: isize) {
+    with_app("salida de arrastre sobre File Shelf", |app| {
+        let gfx = app.gfx.clone();
+        if let Some(primary) = app.menubar.as_mut() {
+            let _ = primary.with_bar(&gfx, hwnd, |bar| bar.shelf_drag_leave(&gfx))?;
+        }
+        Ok(())
+    });
+}
+
+pub fn menu_bar_shelf_drop(hwnd: isize, files: Vec<String>, x: i32, y: i32) -> DROPEFFECT {
+    with_app_value("soltar en File Shelf", |app| {
+        let gfx = app.gfx.clone();
+        let Some(primary) = app.menubar.as_mut() else {
+            return Ok(DROPEFFECT::default());
+        };
+        Ok(primary
+            .with_bar(&gfx, hwnd, |bar| bar.shelf_drop(&gfx, files, x, y))?
+            .unwrap_or_default())
+    })
 }
 
 pub fn menu_bar_dismiss_island() {

@@ -55,6 +55,7 @@ pub(super) fn run_outside(outside: Outside) {
             copy,
         }),
         Outside::EmptyBin => submit(ShellAction::EmptyBin),
+        Outside::ShelfDragOut(path) => crate::menubar::start_shelf_drag_out(&path),
         Outside::QuitDock => request_quit(),
         Outside::OpenAsAdmin(id) => submit(ShellAction::OpenAsAdmin { id }),
         Outside::ShowDesktop => launcher::show_desktop(),

@@ -1,7 +1,10 @@
 //! Modular expanded notch hub (Media, Clipboard, File Shelf) and GPU-driven
 //! expand/collapse lifecycle, kept isolated from `menubar.rs` for clean upstream merges.
 
-use std::time::{Duration, Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use muelle_shell::system;
@@ -15,6 +18,7 @@ use windows::{
     },
     Win32::{
         Foundation::{HWND, LPARAM, POINT, WPARAM},
+        System::Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE},
         UI::{
             Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
             WindowsAndMessaging::{GetCursorPos, KillTimer, PostMessageW, SetTimer, WM_APP},
@@ -27,7 +31,7 @@ use windows_numerics::{Vector2, Vector3};
 use super::{
     ExitAnimation, Gfx, Island, IslandAction, IslandGeometry, IslandHit, MediaControl, MenuBar,
     Span, Track, add_panel_text, add_rounded_box, add_visual, clipboard, hit_zones, rgba,
-    set_hit_zones, track_title,
+    set_hit_zones, shelf, track_title,
 };
 use crate::gfx::Ink;
 
@@ -104,6 +108,9 @@ pub(super) struct ViewContext<'a> {
     pub clipboard: Option<&'a clipboard::ClipboardHistory>,
     pub clipboard_scroll: usize,
     pub copied_index: Option<usize>,
+    pub shelf: Option<&'a shelf::FileShelf>,
+    pub shelf_scroll: usize,
+    pub shelf_drag_hovering: bool,
     pub hits: &'a mut Vec<IslandHit>,
 }
 
@@ -361,20 +368,15 @@ impl NotchView for ClipboardView {
     }
 }
 
-struct PlaceholderView {
-    tab: NotchTab,
-    height: f32,
-    title: &'static str,
-    hint: &'static str,
-}
+struct FileShelfView;
 
-impl NotchView for PlaceholderView {
+impl NotchView for FileShelfView {
     fn tab(&self) -> NotchTab {
-        self.tab
+        NotchTab::FileShelf
     }
 
     fn content_height(&self) -> f32 {
-        self.height
+        shelf::CONTENT_HEIGHT
     }
 
     fn render(
@@ -383,32 +385,15 @@ impl NotchView for PlaceholderView {
         layers: &VisualCollection,
         ctx: &mut ViewContext<'_>,
     ) -> Result<()> {
-        let bounds = ctx.bounds;
-        let pad = bounds.px(14.0);
-        let card_w = (bounds.width - pad * 2.0).max(0.0);
-        let card_h = (bounds.height - bounds.px(20.0)).max(0.0);
-        let card_y = bounds.top + bounds.px(8.0);
-        add_rounded_box(
-            &gfx.compositor,
-            layers,
-            pad,
-            card_y,
-            card_w,
-            card_h,
-            bounds.px(12.0),
-            bounds.control_fill,
-            Some(bounds.border),
-        )?;
-        render_empty_card(
+        shelf::draw_tab(
             gfx,
             layers,
-            bounds,
-            pad,
-            card_y,
-            card_h,
-            self.tab.glyph(),
-            self.title,
-            self.hint,
+            ctx.geometry,
+            ctx.bounds,
+            ctx.shelf,
+            ctx.shelf_scroll,
+            ctx.shelf_drag_hovering,
+            ctx.hits,
         )
     }
 }
@@ -490,13 +475,7 @@ fn render_empty_card(
 
 static MEDIA_VIEW: MediaView = MediaView;
 static CLIPBOARD_VIEW: ClipboardView = ClipboardView;
-
-static FILE_SHELF_VIEW: PlaceholderView = PlaceholderView {
-    tab: NotchTab::FileShelf,
-    height: 148.0,
-    title: "File Shelf",
-    hint: "Drop files onto the notch to stage them",
-};
+static FILE_SHELF_VIEW: FileShelfView = FileShelfView;
 
 pub(super) fn view_for(tab: NotchTab) -> &'static dyn NotchView {
     match tab {
@@ -592,7 +571,7 @@ pub(super) fn draw_compact_hub_button(
 /// Renders the segmented tab bar and the active `NotchView` inside the expanded popup.
 #[expect(
     clippy::too_many_arguments,
-    reason = "Notch panel coordinates tab bar, media snapshot, clipboard state and hits"
+    reason = "Notch panel coordinates tab bar, media snapshot, clipboard/shelf state and hits"
 )]
 pub(super) fn draw_panel(
     gfx: &Gfx,
@@ -605,6 +584,9 @@ pub(super) fn draw_panel(
     clipboard: Option<&clipboard::ClipboardHistory>,
     clipboard_scroll: usize,
     copied_index: Option<usize>,
+    shelf: Option<&shelf::FileShelf>,
+    shelf_scroll: usize,
+    shelf_drag_hovering: bool,
     hits: &mut Vec<IslandHit>,
 ) -> Result<()> {
     let c = &gfx.compositor;
@@ -706,6 +688,9 @@ pub(super) fn draw_panel(
         clipboard,
         clipboard_scroll,
         copied_index,
+        shelf,
+        shelf_scroll,
+        shelf_drag_hovering,
         hits,
     };
     view.render(gfx, layers, &mut ctx)
@@ -717,6 +702,9 @@ pub(super) struct NotchState {
     pub(super) clipboard_scroll: usize,
     pub(super) copied_index: Option<usize>,
     copied_timer: bool,
+    pub(super) shelf_scroll: usize,
+    pub(super) shelf_drag_hovering: bool,
+    pending_shelf_drag: Option<(usize, f32, f32)>,
     hover_target: Option<Island>,
     hover_timer: bool,
     opened_by_hover_at: Option<Instant>,
@@ -881,8 +869,177 @@ impl MenuBar {
         self.notch_cancel_hover();
         self.notch_cancel_collapse();
         self.notch_cancel_copied_feedback();
+        self.notch.shelf_drag_hovering = false;
+        self.notch.pending_shelf_drag = None;
         self.notch.popup_host = None;
         self.notch.opened_by_hover_at = None;
+    }
+
+    fn point_hits_notch_drop_zone(&self, screen_x: i32, screen_y: i32) -> bool {
+        let lx = (screen_x - self.bounds.left) as f32;
+        let in_triggers = self.triggers_span.width() > 0.0
+            && lx >= self.triggers_span.left
+            && lx < self.triggers_span.right
+            && screen_y >= self.bounds.top
+            && screen_y < self.bounds.bottom;
+        let zones = hit_zones(self.hwnd.0 as isize);
+        let in_panel = self.panel_span.width() > 0.0
+            && lx >= self.panel_span.left
+            && lx < self.panel_span.right
+            && screen_y >= self.bounds.bottom
+            && screen_y < zones.panel_bottom;
+        in_triggers || in_panel
+    }
+
+    /// OLE `DragEnter` / `DragOver` with `CF_HDROP`: expands the notch directly to
+    /// the File Shelf tab when files enter the notch or panel zone.
+    pub fn shelf_drag_over(&mut self, gfx: &Gfx, x: i32, y: i32) -> Result<DROPEFFECT> {
+        if !self.point_hits_notch_drop_zone(x, y) {
+            if self.notch.shelf_drag_hovering {
+                self.notch.shelf_drag_hovering = false;
+                self.refresh(gfx)?;
+            }
+            return Ok(DROPEFFECT_NONE);
+        }
+        self.notch_cancel_hover();
+        self.notch_cancel_collapse();
+        self.notch.shelf_drag_hovering = true;
+        self.notch.tab = NotchTab::FileShelf;
+        self.panel = Some(Island::Notch(NotchTab::FileShelf));
+        self.refresh(gfx)?;
+        Ok(DROPEFFECT_COPY)
+    }
+
+    pub fn shelf_drag_leave(&mut self, gfx: &Gfx) -> Result<()> {
+        if self.notch.shelf_drag_hovering {
+            self.notch.shelf_drag_hovering = false;
+            self.refresh(gfx)?;
+        }
+        Ok(())
+    }
+
+    pub fn shelf_drop(
+        &mut self,
+        gfx: &Gfx,
+        files: Vec<String>,
+        x: i32,
+        y: i32,
+    ) -> Result<DROPEFFECT> {
+        self.notch.shelf_drag_hovering = false;
+        if !self.point_hits_notch_drop_zone(x, y) {
+            self.refresh(gfx)?;
+            return Ok(DROPEFFECT_NONE);
+        }
+        if let Some(shelf) = &mut self.shelf {
+            shelf.add_paths(files);
+            self.notch.shelf_scroll = self.notch.shelf_scroll.min(shelf.max_scroll());
+        }
+        self.notch_cancel_collapse();
+        self.notch.tab = NotchTab::FileShelf;
+        self.panel = Some(Island::Notch(NotchTab::FileShelf));
+        track_leave(self.hwnd);
+        self.refresh(gfx)?;
+        Ok(DROPEFFECT_COPY)
+    }
+
+    pub(super) fn notch_remove_shelf(&mut self, gfx: &Gfx, index: usize) -> Result<()> {
+        if let Some(shelf) = &mut self.shelf
+            && shelf.remove(index)
+        {
+            self.notch.shelf_scroll = self.notch.shelf_scroll.min(shelf.max_scroll());
+            self.refresh(gfx)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn notch_clear_shelf(&mut self, gfx: &Gfx) -> Result<()> {
+        if let Some(shelf) = &mut self.shelf
+            && shelf.clear()
+        {
+            self.notch.shelf_scroll = 0;
+            self.refresh(gfx)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn scroll_shelf_at(
+        &mut self,
+        gfx: &Gfx,
+        point: POINT,
+        delta: i16,
+    ) -> Result<bool> {
+        if self.panel != Some(Island::Notch(NotchTab::FileShelf))
+            || !self.visible
+            || (self.auto_hide && !self.revealed)
+            || delta == 0
+        {
+            return Ok(false);
+        }
+        let x = (point.x - self.bounds.left) as f32;
+        let zones = hit_zones(self.hwnd.0 as isize);
+        let in_panel = x >= self.panel_span.left
+            && x < self.panel_span.right
+            && point.y >= self.bounds.bottom
+            && point.y < zones.panel_bottom;
+        if !in_panel {
+            return Ok(false);
+        }
+        let max_scroll = self
+            .shelf
+            .as_ref()
+            .map_or(0, shelf::FileShelf::max_scroll);
+        if max_scroll == 0 {
+            return Ok(false);
+        }
+        let next = if delta < 0 {
+            (self.notch.shelf_scroll + 1).min(max_scroll)
+        } else {
+            self.notch.shelf_scroll.saturating_sub(1)
+        };
+        if next != self.notch.shelf_scroll {
+            self.notch.shelf_scroll = next;
+            self.refresh(gfx)?;
+        }
+        Ok(true)
+    }
+
+    pub fn press_shelf(&mut self, x: f32, y: f32) -> bool {
+        self.notch.pending_shelf_drag = None;
+        let Some(index) = self.island_hits.iter().find_map(|hit| match hit.action {
+            IslandAction::ShelfDrag(index) if hit.at(x, y) => Some(index),
+            _ => None,
+        }) else {
+            return false;
+        };
+        self.notch.pending_shelf_drag = Some((index, x, y));
+        true
+    }
+
+    pub fn cancel_shelf_drag(&mut self) {
+        self.notch.pending_shelf_drag = None;
+    }
+
+    pub(super) fn shelf_dragging(&self) -> bool {
+        self.notch.pending_shelf_drag.is_some() || self.notch.shelf_drag_hovering
+    }
+
+    /// Returns a staged file path once the user drags past `DRAG_THRESHOLD_PX` so
+    /// the caller can run `DoDragDrop` outside the `App` borrow.
+    pub fn take_shelf_drag_out(&mut self, x: f32, y: f32) -> Option<PathBuf> {
+        let (index, ox, oy) = self.notch.pending_shelf_drag?;
+        if !super::primary_button_pressed() {
+            self.notch.pending_shelf_drag = None;
+            return None;
+        }
+        let scale = self.look.as_ref().map_or(1.0, |look| look.scale);
+        if (x - ox).hypot(y - oy) < shelf::DRAG_THRESHOLD_PX * scale {
+            return None;
+        }
+        self.notch.pending_shelf_drag = None;
+        self.shelf
+            .as_ref()
+            .and_then(|shelf| shelf.get(index))
+            .map(|item| item.path.clone())
     }
 
     /// Handled on `WM_CLIPBOARDUPDATE` (primary bar only). Updates the in-memory
@@ -1404,6 +1561,94 @@ mod tests {
         assert_eq!(scrolled_rows, vec![2, 3, 4, 5, 6]);
 
         bar.dismiss_island(&gfx)?;
+        assert!(bar.notch.timers_idle());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires Windows desktop composition; hidden bar, synthetic paths only"]
+    fn native_file_shelf_drag_in_remove_clear_and_idle() -> Result<()> {
+        use anyhow::Context;
+        use windows::Win32::System::WinRT::{
+            CreateDispatcherQueueController, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
+            DispatcherQueueOptions,
+        };
+
+        // SAFETY: Initializes the test thread's WinRT dispatcher queue.
+        let _queue = unsafe {
+            CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            })?
+        };
+        let gfx = Gfx::new()?;
+        let mut bar = MenuBar::create(
+            &gfx,
+            false,
+            false,
+            false,
+            super::super::MenuBarWidgets::default(),
+        )?;
+        bar.set_visible(false)?;
+
+        let drop_x = bar.bounds.left + ((bar.triggers_span.left + bar.triggers_span.right) / 2.0) as i32;
+        let drop_y = bar.bounds.top + ((bar.bounds.bottom - bar.bounds.top) / 2);
+
+        // Dragging over the collapsed notch expands directly to the File Shelf tab.
+        assert_eq!(bar.shelf_drag_over(&gfx, drop_x, drop_y)?, DROPEFFECT_COPY);
+        assert_eq!(bar.panel, Some(Island::Notch(NotchTab::FileShelf)));
+        assert!(bar.notch.shelf_drag_hovering);
+
+        // Dropping adds deduplicated paths and builds drag + remove + clear hit zones.
+        assert_eq!(
+            bar.shelf_drop(
+                &gfx,
+                vec![
+                    r"C:\Temp\alpha.txt".to_owned(),
+                    r"C:\Temp\beta.png".to_owned(),
+                    r"c:\temp\ALPHA.TXT".to_owned(),
+                ],
+                drop_x,
+                drop_y,
+            )?,
+            DROPEFFECT_COPY
+        );
+        assert!(!bar.notch.shelf_drag_hovering);
+        assert_eq!(bar.shelf.as_ref().map(|s| s.items().len()), Some(2));
+        assert!(
+            bar.island_hits
+                .iter()
+                .any(|h| matches!(h.action, IslandAction::ShelfDrag(0)))
+        );
+        assert!(
+            bar.island_hits
+                .iter()
+                .any(|h| matches!(h.action, IslandAction::RemoveShelf(0)))
+        );
+
+        // Remove first item via click on its 'x' hit.
+        let (left, top, right, bottom) = bar
+            .island_hits
+            .iter()
+            .find(|h| matches!(h.action, IslandAction::RemoveShelf(0)))
+            .context("missing remove hit")?
+            .bounds;
+        bar.click(&gfx, (left + right) / 2.0, (top + bottom) / 2.0)?;
+        assert_eq!(bar.shelf.as_ref().map(|s| s.items().len()), Some(1));
+
+        // Clear remaining items via click on Clear button.
+        let (left, top, right, bottom) = bar
+            .island_hits
+            .iter()
+            .find(|h| matches!(h.action, IslandAction::ClearShelf))
+            .context("missing clear hit")?
+            .bounds;
+        bar.click(&gfx, (left + right) / 2.0, (top + bottom) / 2.0)?;
+        assert_eq!(bar.shelf.as_ref().map(|s| s.items().len()), Some(0));
+
+        bar.dismiss_island(&gfx)?;
+        assert!(bar.panel.is_none());
         assert!(bar.notch.timers_idle());
         Ok(())
     }

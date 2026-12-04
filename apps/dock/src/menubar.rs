@@ -23,6 +23,10 @@ mod clipboard;
 mod keyboard;
 #[path = "menubar/notch.rs"]
 mod notch;
+#[path = "menubar/shelf.rs"]
+mod shelf;
+
+pub use shelf::start_drag_out as start_shelf_drag_out;
 use muelle_config::{IslandStyle, Language};
 use muelle_shell::{
     accessories::{Kind as AccessoryKind, Snapshot as AccessorySnapshot},
@@ -330,6 +334,7 @@ struct Look {
     usage_refreshing: bool,
     track: Option<Track>,
     clipboard_view: (u64, usize, Option<usize>),
+    shelf_view: (u64, usize, bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,6 +456,9 @@ enum IslandAction {
     Toggle(Island),
     SelectTab(notch::NotchTab),
     CopyClipboard(usize),
+    RemoveShelf(usize),
+    ClearShelf,
+    ShelfDrag(usize),
     Media(MediaControl),
     Player(u64),
     Volume(VolumeTrack),
@@ -687,6 +695,8 @@ pub struct MenuBar {
     panel: Option<Island>,
     notch: notch::NotchState,
     clipboard: Option<clipboard::ClipboardHistory>,
+    shelf: Option<shelf::FileShelf>,
+    drop_target_registered: bool,
     visual_height: i32,
     triggers_span: Span,
     panel_span: Span,
@@ -1541,6 +1551,8 @@ impl MenuBar {
             panel: None,
             notch: notch::NotchState::default(),
             clipboard: primary.then(|| clipboard::ClipboardHistory::listen(hwnd)),
+            shelf: primary.then(shelf::FileShelf::default),
+            drop_target_registered: shelf::register_drop_target(hwnd),
             visual_height: 0,
             triggers_span: Span::default(),
             panel_span: Span::default(),
@@ -1745,6 +1757,7 @@ impl MenuBar {
     /// Draws the primary bar's `look` on this copy's display.
     fn follow(&mut self, gfx: &Gfx, primary: &Look, active: Option<RECT>) -> Result<()> {
         let clipboard_view = self.clipboard_view_key();
+        let shelf_view = self.shelf_view_key();
         let Some(mirror) = &mut self.mirror else {
             return Ok(());
         };
@@ -1761,6 +1774,7 @@ impl MenuBar {
         // Its own popup, if open there.
         look.panel = self.panel;
         look.clipboard_view = clipboard_view;
+        look.shelf_view = shelf_view;
         look.dim_app = active.is_some_and(|active| active != display);
         mirror.source = Some(look.clone());
         // Whether there is a volume to slide, as on the primary bar.
@@ -1802,12 +1816,14 @@ impl MenuBar {
         bar.usage = self.usage.take();
         bar.tray = self.tray.take();
         bar.clipboard = self.clipboard.take();
+        bar.shelf = self.shelf.take();
         let result = action(bar);
         self.media = bar.media.take();
         self.audio = bar.audio.take();
         self.usage = bar.usage.take();
         self.tray = bar.tray.take();
         self.clipboard = bar.clipboard.take();
+        self.shelf = bar.shelf.take();
         result
     }
 
@@ -1997,7 +2013,7 @@ impl MenuBar {
 
     /// The pointer reached the top edge or left the bar.
     pub fn hover(&mut self, gfx: &Gfx, inside: bool) -> Result<()> {
-        if (self.volume_drag.is_some() || self.seeking()) && !inside {
+        if (self.volume_drag.is_some() || self.seeking() || self.shelf_dragging()) && !inside {
             return Ok(());
         }
         if !inside && self.panel.is_some() {
@@ -2229,7 +2245,7 @@ impl MenuBar {
         } else {
             self.triggers_span
         };
-        if self.panel.is_some() && (x < span.left || x >= span.right) {
+        if self.panel.is_some() && !self.shelf_dragging() && (x < span.left || x >= span.right) {
             self.dismiss_island(gfx)?;
         }
         self.notch_track_hover(x, y);
@@ -2557,6 +2573,13 @@ impl MenuBar {
                 IslandAction::CopyClipboard(index) => {
                     return self.notch_copy_clipboard(gfx, index);
                 }
+                IslandAction::RemoveShelf(index) => {
+                    return self.notch_remove_shelf(gfx, index);
+                }
+                IslandAction::ClearShelf => {
+                    return self.notch_clear_shelf(gfx);
+                }
+                IslandAction::ShelfDrag(_) => return Ok(()), // Handled on press + drag move.
                 IslandAction::Refresh => {
                     if let Some(usage) = &mut self.usage {
                         usage.refresh(true);
@@ -2696,6 +2719,18 @@ impl MenuBar {
         }
     }
 
+    fn shelf_view_key(&self) -> (u64, usize, bool) {
+        if self.panel == Some(Island::Notch(notch::NotchTab::FileShelf)) {
+            (
+                self.shelf.as_ref().map_or(0, shelf::FileShelf::revision),
+                self.notch.shelf_scroll,
+                self.notch.shelf_drag_hovering,
+            )
+        } else {
+            (0, 0, false)
+        }
+    }
+
     /// Redraws the bar if anything it shows has changed.
     pub fn refresh(&mut self, gfx: &Gfx) -> Result<()> {
         if let Some(mirror) = &self.mirror {
@@ -2703,6 +2738,7 @@ impl MenuBar {
                 Some(mut look) => {
                     look.panel = self.panel;
                     look.clipboard_view = self.clipboard_view_key();
+                    look.shelf_view = self.shelf_view_key();
                     self.apply_look(gfx, look)
                 }
                 None => Ok(()),
@@ -2769,6 +2805,7 @@ impl MenuBar {
             usage_refreshing: self.usage.as_ref().is_some_and(UsageMonitor::is_refreshing),
             track,
             clipboard_view: self.clipboard_view_key(),
+            shelf_view: self.shelf_view_key(),
         };
         self.apply_look(gfx, look)
     }
@@ -3719,6 +3756,9 @@ impl MenuBar {
                     self.clipboard.as_ref(),
                     self.notch.clipboard_scroll,
                     self.notch.copied_index,
+                    self.shelf.as_ref(),
+                    self.notch.shelf_scroll,
+                    self.notch.shelf_drag_hovering,
                     &mut self.island_hits,
                 )?,
                 Island::Volume => {}
@@ -4475,7 +4515,7 @@ impl MenuBar {
     }
 
     pub fn scroll_at(&mut self, gfx: &Gfx, point: POINT, delta: i16) -> Result<bool> {
-        if self.scroll_clipboard_at(gfx, point, delta)? {
+        if self.scroll_clipboard_at(gfx, point, delta)? || self.scroll_shelf_at(gfx, point, delta)? {
             return Ok(true);
         }
         self.scroll_usage_at(point, delta)
@@ -5470,7 +5510,9 @@ fn draw_bubble_player(
 impl Drop for MenuBar {
     fn drop(&mut self) {
         self.notch_cleanup();
+        shelf::revoke_drop_target(self.hwnd, &mut self.drop_target_registered);
         self.clipboard = None;
+        self.shelf = None;
         self.tray_registry = None;
         self.tray = None;
         self.keyboard = None;
